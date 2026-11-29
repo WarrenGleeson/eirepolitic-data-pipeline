@@ -8,6 +8,10 @@ permissions:
 
 env:
   AWS_REGION: us-east-2
+  HD_STATE_FILE: /tmp/high-director-refresh-state.json
+  HD_ORIGINAL_ZIP: /tmp/high-director-original.zip
+  HD_CANDIDATE_ZIP: /tmp/high-director-candidate.zip
+  HD_UPDATED_MARKER: /tmp/high-director-updated
 
 jobs:
   refresh:
@@ -49,5 +53,116 @@ jobs:
           echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
           echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
 
-      - name: Refresh existing High Director Lambda execution plane
-        run: python scripts/high_director_lambda_refresh.py
+      - name: Prepare candidate package without mutating Lambda
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import boto3
+          import requests
+          from scripts import high_director_lambda_refresh as d
+
+          client = boto3.client('lambda', region_name=d.REGION)
+          current = client.get_function(FunctionName=d.FUNCTION)
+          config = current['Configuration']
+          if config.get('Handler') != 'src.app.handler' or config.get('Runtime') != 'python3.13':
+              raise RuntimeError('unexpected live Lambda runtime/handler')
+          env = dict(config.get('Environment', {}).get('Variables', {}))
+          token = env.get('GITHUB_TOKEN', '')
+          if not token or not env.get('APP_API_KEY', ''):
+              raise RuntimeError('required existing Lambda credentials missing')
+          response = requests.get(current['Code']['Location'], timeout=40)
+          response.raise_for_status()
+          original = response.content
+          candidate = d.build_package(original, token)
+          open(os.environ['HD_ORIGINAL_ZIP'], 'wb').write(original)
+          open(os.environ['HD_CANDIDATE_ZIP'], 'wb').write(candidate)
+          with open(os.environ['HD_STATE_FILE'], 'w', encoding='utf-8') as handle:
+              json.dump({'revision_id': config['RevisionId'], 'code_sha256': config['CodeSha256']}, handle)
+          print('candidate package prepared')
+          PY
+
+      - name: Ensure immutable rollback snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import boto3
+          from scripts import high_director_lambda_refresh as d
+
+          state = json.load(open(os.environ['HD_STATE_FILE'], encoding='utf-8'))
+          client = boto3.client('lambda', region_name=d.REGION)
+          latest = d.await_ready(client)
+          if latest['RevisionId'] != state['revision_id'] or latest['CodeSha256'] != state['code_sha256']:
+              raise RuntimeError('Lambda changed after candidate preparation')
+          d.ensure_rollback_snapshot(client, latest)
+          PY
+
+      - name: Update Lambda code with candidate execution plane
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          import boto3
+          from scripts import high_director_lambda_refresh as d
+
+          state = json.load(open(os.environ['HD_STATE_FILE'], encoding='utf-8'))
+          client = boto3.client('lambda', region_name=d.REGION)
+          latest = d.await_ready(client)
+          if latest['CodeSha256'] != state['code_sha256']:
+              raise RuntimeError('Lambda code changed before update')
+          candidate = open(os.environ['HD_CANDIDATE_ZIP'], 'rb').read()
+          client.update_function_code(
+              FunctionName=d.FUNCTION,
+              ZipFile=candidate,
+              RevisionId=latest['RevisionId'],
+              Publish=False,
+          )
+          d.await_ready(client)
+          open(os.environ['HD_UPDATED_MARKER'], 'w', encoding='utf-8').write('updated\n')
+          print('candidate code applied')
+          PY
+
+      - name: Smoke test V1, MCP, and authenticated AWS artifact retrieval
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import boto3
+          from scripts import high_director_lambda_refresh as d
+
+          client = boto3.client('lambda', region_name=d.REGION)
+          config = client.get_function_configuration(FunctionName=d.FUNCTION)
+          api_key = config.get('Environment', {}).get('Variables', {}).get('APP_API_KEY', '')
+          if not api_key:
+              raise RuntimeError('APP_API_KEY missing during smoke')
+          d.smoke(client, api_key)
+          PY
+
+      - name: Roll back original Lambda code after failed update or smoke
+        if: failure()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "$HD_UPDATED_MARKER" ]; then
+            echo "No Lambda code update occurred; rollback not required."
+            exit 0
+          fi
+          python - <<'PY'
+          import os
+          import boto3
+          from scripts import high_director_lambda_refresh as d
+
+          client = boto3.client('lambda', region_name=d.REGION)
+          d.await_ready(client)
+          original = open(os.environ['HD_ORIGINAL_ZIP'], 'rb').read()
+          client.update_function_code(FunctionName=d.FUNCTION, ZipFile=original, Publish=False)
+          d.await_ready(client)
+          print('automatic original-code rollback complete')
+          PY
