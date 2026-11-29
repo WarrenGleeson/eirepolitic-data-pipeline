@@ -5,7 +5,8 @@ on:
     inputs:
       operation:
         description: Structured AWS operation
-        required: true
+        required: false
+        default: sts_get_caller_identity
         type: choice
         options:
           - sts_get_caller_identity
@@ -25,17 +26,17 @@ on:
           - lambda_update_function_configuration
       region:
         description: AWS region
-        required: true
+        required: false
         default: us-east-2
         type: string
       parameters_json:
         description: JSON object of operation-specific parameters
-        required: true
+        required: false
         default: '{}'
         type: string
       confirm_write:
         description: Required for write operations
-        required: true
+        required: false
         default: false
         type: boolean
 
