@@ -6,9 +6,10 @@ on:
       operation:
         description: Structured AWS operation
         required: false
-        default: sts_get_caller_identity
+        default: aws_inventory
         type: choice
         options:
+          - aws_inventory
           - sts_get_caller_identity
           - lambda_list_functions
           - lambda_get_function
@@ -90,6 +91,7 @@ jobs:
           HD_REGION: ${{ inputs.region }}
           HD_PARAMETERS_JSON: ${{ inputs.parameters_json }}
           HD_CONFIRM_WRITE: ${{ inputs.confirm_write }}
+          HD_RESULT_PATH: high-director-aws-result.json
         run: |
           set -euo pipefail
           python scripts/high_director_aws_operator.py \
@@ -97,3 +99,12 @@ jobs:
             --region "$HD_REGION" \
             --parameters-json "$HD_PARAMETERS_JSON" \
             --confirm-write "$HD_CONFIRM_WRITE"
+
+      - name: Upload sanitized AWS result
+        if: always() && hashFiles('high-director-aws-result.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: high-director-aws-result-${{ github.run_id }}
+          path: high-director-aws-result.json
+          if-no-files-found: error
+          retention-days: 7
