@@ -1,0 +1,110 @@
+name: High Director artifact reader diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  FUNCTION_NAME: github-gpt-wrapper-GithubGptWrapper-SKhOCHfaqOtn
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    environment: instagram-publishing
+    timeout-minutes: 10
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.INSTAGRAM_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INSTAGRAM_AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
+
+      - name: Assume High Director AWS administrator role
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          credentials="$(aws sts assume-role \
+            --role-arn "arn:aws:iam::${account_id}:role/HighDirectorAwsAdmin" \
+            --role-session-name "high-director-artifact-diag-${GITHUB_RUN_ID}" \
+            --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+            --output text)"
+          read -r access_key secret_key session_token <<< "$credentials"
+          echo "::add-mask::$access_key"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$session_token"
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
+
+      - name: Download current Lambda package read-only
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="$(aws lambda get-function --function-name "$FUNCTION_NAME" --query 'Code.Location' --output text)"
+          curl -fsSL "$url" -o /tmp/lambda.zip
+          unzip -q /tmp/lambda.zip -d /tmp/lambda
+
+      - name: Load existing GitHub token without exposing it
+        shell: bash
+        run: |
+          set -euo pipefail
+          token="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query 'Environment.Variables.GITHUB_TOKEN' --output text)"
+          test -n "$token"
+          echo "::add-mask::$token"
+          echo "GITHUB_TOKEN=$token" >> "$GITHUB_ENV"
+          owner="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query 'Environment.Variables.GITHUB_OWNER' --output text)"
+          test -n "$owner"
+          echo "GITHUB_OWNER=$owner" >> "$GITHUB_ENV"
+
+      - name: Verify live wrapper gh_request returns response object
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp/lambda
+          PYTHONPATH=/tmp/lambda python - <<'PY'
+          from src import app
+          response = app.gh_request('GET', f'/repos/{app.GITHUB_OWNER}/eirepolitic-data-pipeline/actions/artifacts/15330097038/zip')
+          if not hasattr(response, 'status_code') or not hasattr(response, 'content'):
+              raise RuntimeError('gh_request did not return an HTTP response object')
+          print('gh_request response object verified')
+          PY
+
+      - name: Verify live wrapper artifact response is ZIP content
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp/lambda
+          PYTHONPATH=/tmp/lambda python - <<'PY'
+          from src import app
+          response = app.gh_request('GET', f'/repos/{app.GITHUB_OWNER}/eirepolitic-data-pipeline/actions/artifacts/15330097038/zip')
+          if response.status_code != 200:
+              raise RuntimeError(f'artifact HTTP status {response.status_code}')
+          if not bytes(response.content).startswith(b'PK'):
+              raise RuntimeError('artifact response is not ZIP content')
+          print('artifact ZIP response verified')
+          PY
+
+      - name: Verify artifact ZIP contains expected JSON member
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp/lambda
+          PYTHONPATH=/tmp/lambda python - <<'PY'
+          import io
+          import json
+          import zipfile
+          from src import app
+          response = app.gh_request('GET', f'/repos/{app.GITHUB_OWNER}/eirepolitic-data-pipeline/actions/artifacts/15330097038/zip')
+          with zipfile.ZipFile(io.BytesIO(bytes(response.content))) as archive:
+              if 'high-director-aws-result.json' not in archive.namelist():
+                  raise RuntimeError('expected JSON member missing')
+              payload = json.loads(archive.read('high-director-aws-result.json').decode('utf-8'))
+          if not isinstance(payload, dict) or payload.get('operation') != 'aws_inventory' or not payload.get('ok'):
+              raise RuntimeError('unexpected artifact JSON envelope')
+          print('artifact JSON member verified')
+          PY
