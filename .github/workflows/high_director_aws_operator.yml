@@ -1,0 +1,98 @@
+name: High Director AWS operator
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Structured AWS operation
+        required: true
+        type: choice
+        options:
+          - sts_get_caller_identity
+          - lambda_list_functions
+          - lambda_get_function
+          - lambda_get_function_configuration
+          - iam_get_role
+          - iam_list_role_policies
+          - iam_list_attached_role_policies
+          - cloudformation_describe_stacks
+          - logs_describe_log_groups
+          - logs_filter_log_events
+          - s3_list_buckets
+          - dynamodb_describe_table
+          - scheduler_get_schedule
+          - events_describe_rule
+          - lambda_update_function_configuration
+      region:
+        description: AWS region
+        required: true
+        default: us-east-2
+        type: string
+      parameters_json:
+        description: JSON object of operation-specific parameters
+        required: true
+        default: '{}'
+        type: string
+      confirm_write:
+        description: Required for write operations
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: ${{ inputs.region }}
+
+jobs:
+  operate:
+    runs-on: ubuntu-latest
+    environment: instagram-publishing
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.INSTAGRAM_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INSTAGRAM_AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ inputs.region }}
+
+      - name: Assume High Director AWS administrator role
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          credentials="$(aws sts assume-role \
+            --role-arn "arn:aws:iam::${account_id}:role/HighDirectorAwsAdmin" \
+            --role-session-name "high-director-aws-${GITHUB_RUN_ID}" \
+            --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+            --output text)"
+          read -r access_key secret_key session_token <<< "$credentials"
+          echo "::add-mask::$access_key"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$session_token"
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
+
+      - name: Run structured AWS operation
+        shell: bash
+        env:
+          HD_OPERATION: ${{ inputs.operation }}
+          HD_REGION: ${{ inputs.region }}
+          HD_PARAMETERS_JSON: ${{ inputs.parameters_json }}
+          HD_CONFIRM_WRITE: ${{ inputs.confirm_write }}
+        run: |
+          set -euo pipefail
+          python scripts/high_director_aws_operator.py \
+            --operation "$HD_OPERATION" \
+            --region "$HD_REGION" \
+            --parameters-json "$HD_PARAMETERS_JSON" \
+            --confirm-write "$HD_CONFIRM_WRITE"
