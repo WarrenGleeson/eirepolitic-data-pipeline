@@ -1,7 +1,7 @@
 """Refresh High Director execution-plane files in the existing shared Lambda.
 
 Uses the current Lambda ZIP as the base package, preserves runtime configuration
-and environment variables, creates an immutable rollback snapshot when needed,
+and environment variables, creates or reuses an immutable rollback snapshot,
 and automatically restores the original ZIP if smoke testing fails.
 """
 from __future__ import annotations
@@ -179,6 +179,24 @@ def smoke(client, api_key: str):
     print("SMOKE PASSED: V1 REST, MCP metadata, API-key denial, authenticated AWS artifact JSON retrieval")
 
 
+def ensure_rollback_snapshot(client, config):
+    paginator = client.get_paginator("list_versions_by_function")
+    for page in paginator.paginate(FunctionName=FUNCTION):
+        for version in page.get("Versions", []):
+            if version.get("Version") != "$LATEST" and version.get("CodeSha256") == config["CodeSha256"]:
+                print("REUSING IMMUTABLE ROLLBACK VERSION " + version["Version"])
+                return version
+
+    snapshot = client.publish_version(
+        FunctionName=FUNCTION,
+        CodeSha256=config["CodeSha256"],
+        RevisionId=config["RevisionId"],
+        Description="High Director rollback snapshot before execution-plane artifact retrieval refresh",
+    )
+    print("PUBLISHED ROLLBACK VERSION " + snapshot["Version"])
+    return snapshot
+
+
 def main():
     client = boto3.client("lambda", region_name=REGION)
     current = client.get_function(FunctionName=FUNCTION)
@@ -201,13 +219,7 @@ def main():
     if latest["RevisionId"] != config["RevisionId"] or latest["CodeSha256"] != config["CodeSha256"]:
         raise RuntimeError("Lambda changed during package preparation; aborting without mutation")
 
-    snapshot = client.publish_version(
-        FunctionName=FUNCTION,
-        CodeSha256=config["CodeSha256"],
-        RevisionId=config["RevisionId"],
-        Description="High Director rollback snapshot before execution-plane artifact retrieval refresh",
-    )
-    print("PUBLISHED ROLLBACK VERSION " + snapshot["Version"])
+    ensure_rollback_snapshot(client, config)
     latest = await_ready(client)
 
     updated = False
