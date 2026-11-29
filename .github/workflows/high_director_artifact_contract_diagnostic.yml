@@ -1,0 +1,125 @@
+name: High Director artifact contract diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  FUNCTION_NAME: github-gpt-wrapper-GithubGptWrapper-SKhOCHfaqOtn
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    environment: instagram-publishing
+    timeout-minutes: 10
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.INSTAGRAM_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INSTAGRAM_AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
+
+      - name: Assume High Director AWS administrator role
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          credentials="$(aws sts assume-role \
+            --role-arn "arn:aws:iam::${account_id}:role/HighDirectorAwsAdmin" \
+            --role-session-name "high-director-artifact-contract-${GITHUB_RUN_ID}" \
+            --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+            --output text)"
+          read -r access_key secret_key session_token <<< "$credentials"
+          echo "::add-mask::$access_key"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$session_token"
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
+
+      - name: Prepare live Lambda package and GitHub token
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="$(aws lambda get-function --function-name "$FUNCTION_NAME" --query 'Code.Location' --output text)"
+          curl -fsSL "$url" -o /tmp/lambda.zip
+          unzip -q /tmp/lambda.zip -d /tmp/lambda
+          token="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query 'Environment.Variables.GITHUB_TOKEN' --output text)"
+          test -n "$token"
+          echo "::add-mask::$token"
+          echo "GITHUB_TOKEN=$token" >> "$GITHUB_ENV"
+          owner="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query 'Environment.Variables.GITHUB_OWNER' --output text)"
+          test -n "$owner"
+          echo "GITHUB_OWNER=$owner" >> "$GITHUB_ENV"
+
+      - name: Probe live gh_request artifact contract
+        id: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp/lambda
+          PYTHONPATH=/tmp/lambda python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from src import app
+          try:
+              result = app.gh_request('GET', f'/repos/{app.GITHUB_OWNER}/eirepolitic-data-pipeline/actions/artifacts/15330097038/zip')
+          except Exception as exc:
+              name = type(exc).__name__
+              if name in {'JSONDecodeError', 'DecodeError'}:
+                  outcome = 'json_error'
+              elif name in {'HTTPError'}:
+                  outcome = 'http_error'
+              else:
+                  outcome = 'exception'
+              print(f'outcome={outcome}')
+              print(f'exception_type={name}')
+          else:
+              if hasattr(result, 'status_code') and hasattr(result, 'content'):
+                  outcome = 'response'
+              elif isinstance(result, dict):
+                  outcome = 'dict'
+              elif isinstance(result, list):
+                  outcome = 'list'
+              elif isinstance(result, tuple):
+                  outcome = 'tuple'
+              else:
+                  outcome = 'other'
+              print(f'outcome={outcome}')
+              print(f'result_type={type(result).__name__}')
+          PY
+
+      - name: Contract is raw HTTP response
+        if: steps.probe.outputs.outcome == 'response'
+        run: echo response
+
+      - name: Contract returns parsed dict
+        if: steps.probe.outputs.outcome == 'dict'
+        run: echo dict
+
+      - name: Contract returns parsed list
+        if: steps.probe.outputs.outcome == 'list'
+        run: echo list
+
+      - name: Contract returns tuple
+        if: steps.probe.outputs.outcome == 'tuple'
+        run: echo tuple
+
+      - name: Contract throws JSON decode error on binary artifact
+        if: steps.probe.outputs.outcome == 'json_error'
+        run: echo json_error
+
+      - name: Contract throws HTTP error on artifact download
+        if: steps.probe.outputs.outcome == 'http_error'
+        run: echo http_error
+
+      - name: Contract throws another exception on artifact download
+        if: steps.probe.outputs.outcome == 'exception'
+        run: echo exception
+
+      - name: Contract returned another type
+        if: steps.probe.outputs.outcome == 'other'
+        run: echo other
