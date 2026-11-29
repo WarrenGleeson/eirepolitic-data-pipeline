@@ -41,20 +41,19 @@ jobs:
           echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
           echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
 
-      - name: Prepare live Lambda package and GitHub token
+      - name: Prepare live Lambda package and runtime settings
         shell: bash
         run: |
           set -euo pipefail
           url="$(aws lambda get-function --function-name "$FUNCTION_NAME" --query 'Code.Location' --output text)"
           curl -fsSL "$url" -o /tmp/lambda.zip
           unzip -q /tmp/lambda.zip -d /tmp/lambda
-          token="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query 'Environment.Variables.GITHUB_TOKEN' --output text)"
-          test -n "$token"
-          echo "::add-mask::$token"
-          echo "GITHUB_TOKEN=$token" >> "$GITHUB_ENV"
-          owner="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query 'Environment.Variables.GITHUB_OWNER' --output text)"
-          test -n "$owner"
-          echo "GITHUB_OWNER=$owner" >> "$GITHUB_ENV"
+          for key in GITHUB_TOKEN GITHUB_OWNER APP_API_KEY HD_AUTH0_ISSUER HD_AUTH0_AUDIENCE HD_AUTH0_CLIENT_ID HD_AUTH0_OPERATOR_SUB; do
+            value="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query "Environment.Variables.${key}" --output text)"
+            test -n "$value"
+            echo "::add-mask::$value"
+            echo "$key=$value" >> "$GITHUB_ENV"
+          done
 
       - name: Probe live gh_request artifact contract
         id: probe
@@ -63,7 +62,6 @@ jobs:
           set -euo pipefail
           cd /tmp/lambda
           PYTHONPATH=/tmp/lambda python - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
           from src import app
           try:
               result = app.gh_request('GET', f'/repos/{app.GITHUB_OWNER}/eirepolitic-data-pipeline/actions/artifacts/15330097038/zip')
@@ -71,7 +69,7 @@ jobs:
               name = type(exc).__name__
               if name in {'JSONDecodeError', 'DecodeError'}:
                   outcome = 'json_error'
-              elif name in {'HTTPError'}:
+              elif name == 'HTTPError':
                   outcome = 'http_error'
               else:
                   outcome = 'exception'
