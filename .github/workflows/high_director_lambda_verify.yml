@@ -1,0 +1,85 @@
+name: High Director Lambda verify
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  FUNCTION_NAME: github-gpt-wrapper-GithubGptWrapper-SKhOCHfaqOtn
+  FUNCTION_URL: https://z2yacqwhvykeh32xasdps5jwdm0nzmqh.lambda-url.us-east-2.on.aws
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    environment: instagram-publishing
+    timeout-minutes: 10
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.INSTAGRAM_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INSTAGRAM_AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
+
+      - name: Assume High Director AWS administrator role
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          credentials="$(aws sts assume-role \
+            --role-arn "arn:aws:iam::${account_id}:role/HighDirectorAwsAdmin" \
+            --role-session-name "high-director-verify-${GITHUB_RUN_ID}" \
+            --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+            --output text)"
+          read -r access_key secret_key session_token <<< "$credentials"
+          echo "::add-mask::$access_key"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$session_token"
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
+
+      - name: Verify Lambda is active
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query State --output text)" = "Active"
+          test "$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query LastUpdateStatus --output text)" = "Successful"
+
+      - name: Verify deployed ZIP contains artifact reader
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="$(aws lambda get-function --function-name "$FUNCTION_NAME" --query 'Code.Location' --output text)"
+          curl -fsSL "$url" -o /tmp/lambda.zip
+          unzip -l /tmp/lambda.zip | grep -q 'execution_plane/artifact_reader.py'
+
+      - name: Verify deployed ZIP contains artifact route
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -p /tmp/lambda.zip execution_plane/lambda_dispatch.py | grep -q '/director/artifacts/{repo}/{artifact_id}'
+
+      - name: Verify artifact endpoint rejects missing API key
+        shell: bash
+        run: |
+          set -euo pipefail
+          code="$(curl -sS -o /tmp/denied.json -w '%{http_code}' "$FUNCTION_URL/director/artifacts/eirepolitic-data-pipeline/15330097038")"
+          test "$code" = "401"
+
+      - name: Verify authenticated historical AWS artifact retrieval
+        shell: bash
+        run: |
+          set -euo pipefail
+          api_key="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query 'Environment.Variables.APP_API_KEY' --output text)"
+          test -n "$api_key"
+          echo "::add-mask::$api_key"
+          code="$(curl -sS -o /tmp/result.json -w '%{http_code}' \
+            -H "X-API-Key: $api_key" \
+            "$FUNCTION_URL/director/artifacts/eirepolitic-data-pipeline/15330097038")"
+          test "$code" = "200"
+          jq -e '.ok == true and .result.ok == true and .result.operation == "aws_inventory"' /tmp/result.json >/dev/null
+          jq -e '.result.result | has("identity") and has("lambda") and has("dynamodb_tables") and has("scheduler_schedules") and has("s3_buckets")' /tmp/result.json >/dev/null
