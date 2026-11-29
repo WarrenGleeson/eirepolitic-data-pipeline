@@ -129,7 +129,26 @@ jobs:
           print('candidate code applied')
           PY
 
-      - name: Smoke test V1, MCP, and authenticated AWS artifact retrieval
+      - name: Smoke legacy V1 REST routes
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import boto3
+          from scripts import high_director_lambda_refresh as d
+
+          client = boto3.client('lambda', region_name=d.REGION)
+          response = d.invoke(client, d.event('/openapi.json'))
+          if response.get('statusCode') != 200:
+              raise RuntimeError('legacy REST smoke failed')
+          body = json.loads(response['body'])
+          if len(body.get('paths', {})) < 25:
+              raise RuntimeError('legacy REST routes missing')
+          print('legacy V1 REST smoke passed')
+          PY
+
+      - name: Smoke MCP OAuth metadata
         shell: bash
         run: |
           set -euo pipefail
@@ -138,11 +157,55 @@ jobs:
           from scripts import high_director_lambda_refresh as d
 
           client = boto3.client('lambda', region_name=d.REGION)
+          response = d.invoke(client, d.event('/.well-known/oauth-protected-resource/director/mcp'))
+          if response.get('statusCode') != 200:
+              raise RuntimeError('MCP metadata smoke failed')
+          print('MCP metadata smoke passed')
+          PY
+
+      - name: Smoke artifact endpoint rejects missing API key
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import boto3
+          from scripts import high_director_lambda_refresh as d
+
+          client = boto3.client('lambda', region_name=d.REGION)
+          path = f'/director/artifacts/{d.ARTIFACT_REPO}/{d.ARTIFACT_ID}'
+          response = d.invoke(client, d.event(path))
+          if response.get('statusCode') != 401:
+              raise RuntimeError(f"artifact endpoint missing-key status {response.get('statusCode')}, expected 401")
+          print('artifact missing-key denial passed')
+          PY
+
+      - name: Smoke authenticated historical AWS artifact retrieval
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import boto3
+          from scripts import high_director_lambda_refresh as d
+
+          client = boto3.client('lambda', region_name=d.REGION)
           config = client.get_function_configuration(FunctionName=d.FUNCTION)
           api_key = config.get('Environment', {}).get('Variables', {}).get('APP_API_KEY', '')
           if not api_key:
               raise RuntimeError('APP_API_KEY missing during smoke')
-          d.smoke(client, api_key)
+          path = f'/director/artifacts/{d.ARTIFACT_REPO}/{d.ARTIFACT_ID}'
+          response = d.invoke(client, d.event(path, headers={'x-api-key': api_key}))
+          if response.get('statusCode') != 200:
+              raise RuntimeError(f"artifact endpoint authenticated status {response.get('statusCode')}, expected 200")
+          payload = json.loads(response['body'])
+          result = payload.get('result', {})
+          if result.get('operation') != 'aws_inventory' or not result.get('ok'):
+              raise RuntimeError('artifact endpoint returned unexpected result envelope')
+          inventory = result.get('result', {})
+          required = {'identity', 'lambda', 'dynamodb_tables', 'scheduler_schedules', 's3_buckets'}
+          if not required.issubset(inventory):
+              raise RuntimeError('artifact endpoint inventory missing required sections')
+          print('authenticated AWS artifact retrieval passed')
           PY
 
       - name: Roll back original Lambda code after failed update or smoke
