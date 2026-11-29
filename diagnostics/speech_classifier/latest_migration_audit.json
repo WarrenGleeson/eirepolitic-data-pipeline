@@ -11,7 +11,7 @@
   "legacy_rows_with_normalized_date_text_absent_from_silver": 2797,
   "legacy_valid_rows": 47275,
   "migration_pct_of_legacy_rows_after_normalization": 93.64,
-  "silver_rows": 66192,
+  "silver_rows": 77315,
   "total_silver_rows_reusing_legacy_after_normalization": 44266,
   "unmatched_historical_sample": [
     {

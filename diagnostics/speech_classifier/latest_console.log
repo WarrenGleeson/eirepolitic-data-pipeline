@@ -1,5 +1,5 @@
 {
-  "classified_or_none_before_model": 66192,
+  "classified_or_none_before_model": 77315,
   "existing_hash_mismatch": 0,
   "legacy_ambiguous_date_hash_keys": 279,
   "legacy_ambiguous_exact_keys": 0,
@@ -21,9 +21,9 @@
   "pending_min_date": null,
   "pending_model": 0,
   "ready_for_live_test": false,
-  "reused_existing": 66192,
+  "reused_existing": 77315,
   "short_text_none": 0,
-  "silver_max_date": "2026-08-28",
+  "silver_max_date": "2026-11-26",
   "silver_min_date": "2024-12-18",
-  "silver_rows": 66192
+  "silver_rows": 77315
 }
