@@ -17,6 +17,7 @@ from typing import Any
 
 
 READ_OPERATIONS = {
+    "aws_inventory",
     "sts_get_caller_identity",
     "lambda_list_functions",
     "lambda_get_function",
@@ -62,11 +63,80 @@ def run_aws(args: list[str], region: str | None = None) -> dict[str, Any] | list
         return {"output": text}
 
 
+def run_aws_soft(args: list[str], region: str | None = None) -> dict[str, Any]:
+    cmd = ["aws", *args, "--output", "json", "--no-cli-pager"]
+    if region:
+        cmd.extend(["--region", region])
+    proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
+    if proc.returncode != 0:
+        return {"ok": False, "error": (proc.stderr.strip() or "AWS CLI command failed")[:2000]}
+    text = proc.stdout.strip()
+    if not text:
+        return {"ok": True, "result": {}}
+    try:
+        return {"ok": True, "result": json.loads(text)}
+    except json.JSONDecodeError:
+        return {"ok": True, "result": {"output": text[:10000]}}
+
+
 def require(params: dict[str, Any], name: str) -> Any:
     value = params.get(name)
     if value is None or value == "":
         fail(f"missing required parameter: {name}")
     return value
+
+
+def compact_inventory(region: str) -> dict[str, Any]:
+    """Return a bounded, non-secret inventory across representative AWS services."""
+    identity = run_aws_soft(["sts", "get-caller-identity"], region)
+    functions = run_aws_soft(["lambda", "list-functions", "--max-items", "50"], region)
+    log_groups = run_aws_soft(["logs", "describe-log-groups", "--limit", "50"], region)
+    buckets = run_aws_soft(["s3api", "list-buckets"])
+    tables = run_aws_soft(["dynamodb", "list-tables", "--limit", "50"], region)
+    schedules = run_aws_soft(["scheduler", "list-schedules", "--max-results", "50"], region)
+    rules = run_aws_soft(["events", "list-rules", "--limit", "50"], region)
+    stacks = run_aws_soft([
+        "cloudformation", "list-stacks", "--stack-status-filter",
+        "CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE",
+    ], region)
+
+    def lambda_summary(payload: dict[str, Any]) -> Any:
+        if not payload.get("ok"):
+            return payload
+        items = payload.get("result", {}).get("Functions", [])
+        return {
+            "ok": True,
+            "count": len(items),
+            "items": [
+                {
+                    "FunctionName": item.get("FunctionName"),
+                    "Runtime": item.get("Runtime"),
+                    "MemorySize": item.get("MemorySize"),
+                    "Timeout": item.get("Timeout"),
+                    "LastModified": item.get("LastModified"),
+                }
+                for item in items[:50]
+            ],
+        }
+
+    def names(payload: dict[str, Any], key: str, field: str | None = None) -> Any:
+        if not payload.get("ok"):
+            return payload
+        value = payload.get("result", {}).get(key, [])
+        if field:
+            value = [item.get(field) for item in value if isinstance(item, dict)]
+        return {"ok": True, "count": len(value), "items": value[:50]}
+
+    return {
+        "identity": identity,
+        "lambda": lambda_summary(functions),
+        "log_groups": names(log_groups, "logGroups", "logGroupName"),
+        "s3_buckets": names(buckets, "Buckets", "Name"),
+        "dynamodb_tables": names(tables, "TableNames"),
+        "scheduler_schedules": names(schedules, "Schedules", "Name"),
+        "eventbridge_rules": names(rules, "Rules", "Name"),
+        "cloudformation_stacks": names(stacks, "StackSummaries", "StackName"),
+    }
 
 
 def build_command(operation: str, params: dict[str, Any]) -> list[str]:
@@ -161,6 +231,13 @@ def write_summary(operation: str, result: Any) -> None:
         handle.write("\n```\n")
 
 
+def write_result_file(envelope: dict[str, Any]) -> None:
+    path = os.environ.get("HD_RESULT_PATH", "high-director-aws-result.json")
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(envelope, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--operation", required=True)
@@ -183,8 +260,11 @@ def main() -> int:
     if operation in WRITE_OPERATIONS and args.confirm_write.lower() != "true":
         fail("write operation requires confirm_write=true")
 
-    command = build_command(operation, params)
-    result = run_aws(command, region=args.region)
+    if operation == "aws_inventory":
+        result = compact_inventory(args.region)
+    else:
+        command = build_command(operation, params)
+        result = run_aws(command, region=args.region)
 
     envelope = {
         "ok": True,
@@ -195,6 +275,7 @@ def main() -> int:
     }
     print(json.dumps(envelope, indent=2, sort_keys=True))
     write_summary(operation, envelope)
+    write_result_file(envelope)
     return 0
 
 
