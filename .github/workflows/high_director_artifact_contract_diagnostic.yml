@@ -41,27 +41,58 @@ jobs:
           echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
           echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
 
-      - name: Prepare live Lambda package and runtime settings
+      - name: Download current Lambda package read-only
         shell: bash
         run: |
           set -euo pipefail
           url="$(aws lambda get-function --function-name "$FUNCTION_NAME" --query 'Code.Location' --output text)"
           curl -fsSL "$url" -o /tmp/lambda.zip
           unzip -q /tmp/lambda.zip -d /tmp/lambda
-          for key in GITHUB_TOKEN GITHUB_OWNER APP_API_KEY HD_AUTH0_ISSUER HD_AUTH0_AUDIENCE HD_AUTH0_CLIENT_ID HD_AUTH0_OPERATOR_SUB; do
-            value="$(aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query "Environment.Variables.${key}" --output text)"
-            test -n "$value"
-            echo "::add-mask::$value"
-            echo "$key=$value" >> "$GITHUB_ENV"
-          done
 
-      - name: Probe live gh_request artifact contract
-        id: probe
+      - name: Probe live module import
+        id: import_probe
         shell: bash
         run: |
           set -euo pipefail
           cd /tmp/lambda
           PYTHONPATH=/tmp/lambda python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import boto3
+          config = boto3.client('lambda', region_name='us-east-2').get_function_configuration(
+              FunctionName='github-gpt-wrapper-GithubGptWrapper-SKhOCHfaqOtn'
+          )
+          os.environ.update(config.get('Environment', {}).get('Variables', {}))
+          try:
+              from src import app
+          except Exception as exc:
+              print('outcome=import_exception')
+              print(f'exception_type={type(exc).__name__}')
+          else:
+              print('outcome=import_ok')
+          PY
+
+      - name: Live module import succeeded
+        if: steps.import_probe.outputs.outcome == 'import_ok'
+        run: echo import_ok
+
+      - name: Live module import failed
+        if: steps.import_probe.outputs.outcome == 'import_exception'
+        run: echo import_exception
+
+      - name: Probe live gh_request artifact contract
+        id: probe
+        if: steps.import_probe.outputs.outcome == 'import_ok'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd /tmp/lambda
+          PYTHONPATH=/tmp/lambda python - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          import boto3
+          config = boto3.client('lambda', region_name='us-east-2').get_function_configuration(
+              FunctionName='github-gpt-wrapper-GithubGptWrapper-SKhOCHfaqOtn'
+          )
+          os.environ.update(config.get('Environment', {}).get('Variables', {}))
           from src import app
           try:
               result = app.gh_request('GET', f'/repos/{app.GITHUB_OWNER}/eirepolitic-data-pipeline/actions/artifacts/15330097038/zip')
