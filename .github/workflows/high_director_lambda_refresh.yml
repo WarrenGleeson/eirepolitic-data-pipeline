@@ -208,6 +208,46 @@ jobs:
           print('authenticated AWS artifact retrieval passed')
           PY
 
+      - name: Smoke exact workflow dispatch run ID
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import boto3
+          from scripts import high_director_lambda_refresh as d
+
+          client = boto3.client('lambda', region_name=d.REGION)
+          config = client.get_function_configuration(FunctionName=d.FUNCTION)
+          api_key = config.get('Environment', {}).get('Variables', {}).get('APP_API_KEY', '')
+          if not api_key:
+              raise RuntimeError('APP_API_KEY missing during workflow dispatch smoke')
+
+          path = '/director/workflows/eirepolitic-data-pipeline/high_director_aws_operator.yml/dispatch'
+          evt = d.event(
+              path,
+              method='POST',
+              headers={'x-api-key': api_key, 'content-type': 'application/json'},
+          )
+          evt['body'] = json.dumps({
+              'ref': 'main',
+              'inputs': {
+                  'operation': 'aws_inventory',
+                  'region': 'us-east-2',
+                  'parameters_json': '{}',
+                  'confirm_write': 'false',
+              },
+          })
+          response = d.invoke(client, evt)
+          if response.get('statusCode') != 200:
+              raise RuntimeError(f"workflow dispatch status {response.get('statusCode')}, expected 200")
+          payload = json.loads(response['body'])
+          run_id = payload.get('result', {}).get('workflow_run_id')
+          if not isinstance(run_id, int) or run_id <= 0:
+              raise RuntimeError('workflow dispatch did not return exact workflow_run_id')
+          print(f'exact workflow dispatch correlation passed: run {run_id}')
+          PY
+
       - name: Roll back original Lambda code after failed update or smoke
         if: failure()
         shell: bash
