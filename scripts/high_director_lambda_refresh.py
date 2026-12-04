@@ -37,6 +37,7 @@ PATHS = (
     "security.py",
     "shared_lambda.py",
     "token_verification.py",
+    "workflow_dispatcher.py",
 )
 MARKER = b"High Director V2 MCP opt-in integration"
 
@@ -191,7 +192,7 @@ def ensure_rollback_snapshot(client, config):
         FunctionName=FUNCTION,
         CodeSha256=config["CodeSha256"],
         RevisionId=config["RevisionId"],
-        Description="High Director rollback snapshot before execution-plane artifact retrieval refresh",
+        Description="High Director rollback snapshot before execution-plane refresh",
     )
     print("PUBLISHED ROLLBACK VERSION " + snapshot["Version"])
     return snapshot
