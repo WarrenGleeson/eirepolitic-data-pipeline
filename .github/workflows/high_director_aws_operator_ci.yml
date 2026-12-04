@@ -1,0 +1,39 @@
+name: Validate High Director AWS operator
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/high_director_aws_operator.py'
+      - 'tests/test_high_director_aws_operator.py'
+      - '.github/workflows/high_director_aws_operator.yml'
+      - '.github/workflows/high_director_aws_operator_ci.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'scripts/high_director_aws_operator.py'
+      - 'tests/test_high_director_aws_operator.py'
+      - '.github/workflows/high_director_aws_operator.yml'
+      - '.github/workflows/high_director_aws_operator_ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install AWS SDK
+        run: python -m pip install --disable-pip-version-check -q boto3
+      - name: Compile operator
+        run: python -m py_compile scripts/high_director_aws_operator.py
+      - name: Run operator unit tests
+        run: python -m unittest tests.test_high_director_aws_operator -v
