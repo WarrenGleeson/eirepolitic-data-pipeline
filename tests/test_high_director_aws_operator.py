@@ -98,9 +98,7 @@ class GenericAwsExecutorTests(unittest.TestCase):
             confirm_write=True,
             confirm_destructive=False,
         )
-        access_key = result["response"]["AccessKey"]
-        self.assertEqual(access_key["AccessKeyId"], "<redacted>")
-        self.assertEqual(access_key["SecretAccessKey"], "<redacted>")
+        self.assertEqual(result["response"]["AccessKey"], "<redacted>")
 
 
 if __name__ == "__main__":

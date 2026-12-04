@@ -35,5 +35,15 @@ jobs:
         run: python -m pip install --disable-pip-version-check -q boto3
       - name: Compile operator
         run: python -m py_compile scripts/high_director_aws_operator.py
-      - name: Run operator unit tests
-        run: python tests/test_high_director_aws_operator.py -v
+      - name: Classify reads and writes
+        run: python tests/test_high_director_aws_operator.py GenericAwsExecutorTests.test_classifies_reads_and_writes -v
+      - name: Execute generic read
+        run: python tests/test_high_director_aws_operator.py GenericAwsExecutorTests.test_read_executes_without_write_confirmation -v
+      - name: Require write confirmation
+        run: python tests/test_high_director_aws_operator.py GenericAwsExecutorTests.test_write_requires_confirmation -v
+      - name: Require destructive confirmation
+        run: python tests/test_high_director_aws_operator.py GenericAwsExecutorTests.test_destructive_requires_second_confirmation -v
+      - name: Execute confirmed write
+        run: python tests/test_high_director_aws_operator.py GenericAwsExecutorTests.test_confirmed_write_executes -v
+      - name: Redact secret fields
+        run: python tests/test_high_director_aws_operator.py GenericAwsExecutorTests.test_secret_fields_are_redacted -v
