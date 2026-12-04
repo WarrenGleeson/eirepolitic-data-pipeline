@@ -1,0 +1,78 @@
+name: High Director generic AWS smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    environment: instagram-publishing
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install AWS SDK
+        run: python -m pip install --disable-pip-version-check -q boto3
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.INSTAGRAM_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INSTAGRAM_AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
+
+      - name: Assume High Director AWS administrator role
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          credentials="$(aws sts assume-role \
+            --role-arn "arn:aws:iam::${account_id}:role/HighDirectorAwsAdmin" \
+            --role-session-name "high-director-generic-smoke-${GITHUB_RUN_ID}" \
+            --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+            --output text)"
+          read -r access_key secret_key session_token <<< "$credentials"
+          echo "::add-mask::$access_key"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$session_token"
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
+
+      - name: Execute generic AWS read through aws_execute
+        shell: bash
+        env:
+          HD_RESULT_PATH: high-director-aws-result.json
+        run: |
+          set -euo pipefail
+          python scripts/high_director_aws_operator.py \
+            --operation aws_execute \
+            --region us-east-2 \
+            --parameters-json '{"service":"sts","action":"get_caller_identity","parameters":{}}' \
+            --confirm-write false \
+            --confirm-destructive false
+
+      - name: Validate sanitized result envelope
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -e '.ok == true and .operation == "aws_execute" and .write == false' high-director-aws-result.json >/dev/null
+          jq -e '.result.service == "sts" and .result.action == "get_caller_identity"' high-director-aws-result.json >/dev/null
+          jq -e '.result.response.Account != null and .result.response.Arn != null' high-director-aws-result.json >/dev/null
+
+      - name: Upload smoke result
+        uses: actions/upload-artifact@v4
+        with:
+          name: high-director-generic-aws-smoke-${{ github.run_id }}
+          path: high-director-aws-result.json
+          retention-days: 7
