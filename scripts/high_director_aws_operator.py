@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 """Structured AWS operator for High Director.
 
-This script intentionally exposes a bounded operation catalog instead of arbitrary
-shell execution. GitHub Actions obtains AWS credentials and assumes the existing
-HighDirectorAwsAdmin role before invoking this script.
+The operator preserves the existing named read operations and adds `aws_execute`,
+a generic boto3-backed AWS API executor. GitHub Actions obtains AWS credentials
+and assumes the existing HighDirectorAwsAdmin role before invoking this script.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import datetime as dt
 import json
 import os
 import subprocess
 import sys
+from decimal import Decimal
 from typing import Any
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
 
 
 READ_OPERATIONS = {
@@ -36,12 +42,94 @@ READ_OPERATIONS = {
 
 WRITE_OPERATIONS = {
     "lambda_update_function_configuration",
+    "aws_execute",
 }
+
+READ_PREFIXES = (
+    "get_",
+    "list_",
+    "describe_",
+    "head_",
+    "lookup_",
+    "search_",
+    "query_",
+    "scan",
+    "batch_get_",
+    "check_",
+    "validate_",
+    "simulate_",
+)
+
+DESTRUCTIVE_PREFIXES = (
+    "delete_",
+    "remove_",
+    "terminate_",
+    "destroy_",
+    "deregister_",
+    "deprovision_",
+    "empty_",
+)
+
+SENSITIVE_KEY_PARTS = (
+    "secret",
+    "password",
+    "token",
+    "credential",
+    "privatekey",
+    "private_key",
+    "accesskey",
+    "access_key",
+    "sessionkey",
+    "session_key",
+)
 
 
 def fail(message: str, code: int = 2) -> None:
     print(json.dumps({"ok": False, "error": message}, indent=2))
     raise SystemExit(code)
+
+
+def json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [json_safe(v) for v in value]
+    if isinstance(value, tuple):
+        return [json_safe(v) for v in value]
+    if isinstance(value, (dt.datetime, dt.date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, bytes):
+        return {"redacted_binary_bytes": len(value)}
+    return value
+
+
+def is_sensitive_key(key: str) -> bool:
+    normalized = key.lower().replace("-", "").replace(" ", "")
+    return any(part.replace("_", "") in normalized for part in SENSITIVE_KEY_PARTS)
+
+
+def redact_sensitive(value: Any) -> Any:
+    if isinstance(value, dict):
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            key_text = str(key)
+            if is_sensitive_key(key_text):
+                redacted[key_text] = "<redacted>"
+            else:
+                redacted[key_text] = redact_sensitive(item)
+        return redacted
+    if isinstance(value, list):
+        return [redact_sensitive(v) for v in value]
+    if isinstance(value, tuple):
+        return [redact_sensitive(v) for v in value]
+    if isinstance(value, str):
+        lowered = value.lower()
+        if "x-amz-signature=" in lowered or "x-amz-security-token=" in lowered:
+            return "<redacted-signed-url>"
+        return value
+    return json_safe(value)
 
 
 def run_aws(args: list[str], region: str | None = None) -> dict[str, Any] | list[Any]:
@@ -136,6 +224,66 @@ def compact_inventory(region: str) -> dict[str, Any]:
         "scheduler_schedules": names(schedules, "Schedules", "Name"),
         "eventbridge_rules": names(rules, "Rules", "Name"),
         "cloudformation_stacks": names(stacks, "StackSummaries", "StackName"),
+    }
+
+
+def classify_generic_action(action: str) -> tuple[bool, bool]:
+    """Return (is_write, is_destructive) for a boto3 method name."""
+    normalized = action.strip().lower()
+    is_read = normalized == "scan" or normalized.startswith(READ_PREFIXES)
+    is_destructive = normalized.startswith(DESTRUCTIVE_PREFIXES)
+    return (not is_read, is_destructive)
+
+
+def generic_aws_execute(
+    *,
+    region: str,
+    params: dict[str, Any],
+    confirm_write: bool,
+    confirm_destructive: bool,
+) -> dict[str, Any]:
+    service = require(params, "service")
+    action = require(params, "action")
+    call_parameters = params.get("parameters", {})
+
+    if not isinstance(service, str) or not service.strip():
+        fail("aws_execute service must be a non-empty string")
+    if not isinstance(action, str) or not action.strip():
+        fail("aws_execute action must be a non-empty string")
+    if not isinstance(call_parameters, dict):
+        fail("aws_execute parameters must be an object")
+
+    service = service.strip()
+    action = action.strip()
+    is_write, is_destructive = classify_generic_action(action)
+
+    if is_write and not confirm_write:
+        fail("aws_execute write operation requires confirm_write=true")
+    if is_destructive and not confirm_destructive:
+        fail("aws_execute destructive operation requires confirm_destructive=true")
+
+    try:
+        client = boto3.client(service, region_name=region)
+    except Exception as exc:
+        fail(f"unable to create boto3 client for service {service}: {type(exc).__name__}")
+
+    method = getattr(client, action, None)
+    if method is None or not callable(method) or action.startswith("_"):
+        fail(f"unsupported boto3 action for {service}: {action}")
+
+    try:
+        response = method(**call_parameters)
+    except (ClientError, BotoCoreError, ParamValidationError) as exc:
+        fail(f"AWS {service}.{action} failed: {exc}")
+    except TypeError as exc:
+        fail(f"AWS {service}.{action} parameter error: {exc}")
+
+    return {
+        "service": service,
+        "action": action,
+        "write": is_write,
+        "destructive": is_destructive,
+        "response": redact_sensitive(json_safe(response)),
     }
 
 
@@ -244,6 +392,7 @@ def main() -> int:
     parser.add_argument("--region", default="us-east-2")
     parser.add_argument("--parameters-json", default="{}")
     parser.add_argument("--confirm-write", default="false")
+    parser.add_argument("--confirm-destructive", default="false")
     args = parser.parse_args()
 
     try:
@@ -257,20 +406,37 @@ def main() -> int:
     if operation not in READ_OPERATIONS | WRITE_OPERATIONS:
         fail(f"operation not allowlisted: {operation}")
 
-    if operation in WRITE_OPERATIONS and args.confirm_write.lower() != "true":
+    confirm_write = args.confirm_write.lower() == "true"
+    confirm_destructive = args.confirm_destructive.lower() == "true"
+
+    if operation == "lambda_update_function_configuration" and not confirm_write:
         fail("write operation requires confirm_write=true")
 
     if operation == "aws_inventory":
         result = compact_inventory(args.region)
+        write = False
+        destructive = False
+    elif operation == "aws_execute":
+        result = generic_aws_execute(
+            region=args.region,
+            params=params,
+            confirm_write=confirm_write,
+            confirm_destructive=confirm_destructive,
+        )
+        write = bool(result.get("write"))
+        destructive = bool(result.get("destructive"))
     else:
         command = build_command(operation, params)
-        result = run_aws(command, region=args.region)
+        result = redact_sensitive(run_aws(command, region=args.region))
+        write = operation in WRITE_OPERATIONS
+        destructive = False
 
     envelope = {
         "ok": True,
         "operation": operation,
         "region": args.region,
-        "write": operation in WRITE_OPERATIONS,
+        "write": write,
+        "destructive": destructive,
         "result": result,
     }
     print(json.dumps(envelope, indent=2, sort_keys=True))
