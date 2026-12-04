@@ -36,4 +36,4 @@ jobs:
       - name: Compile operator
         run: python -m py_compile scripts/high_director_aws_operator.py
       - name: Run operator unit tests
-        run: python -m unittest tests.test_high_director_aws_operator -v
+        run: python tests/test_high_director_aws_operator.py -v
