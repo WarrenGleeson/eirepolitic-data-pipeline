@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - aws_inventory
+          - aws_execute
           - sts_get_caller_identity
           - lambda_list_functions
           - lambda_get_function
@@ -36,7 +37,12 @@ on:
         default: '{}'
         type: string
       confirm_write:
-        description: Required for write operations
+        description: Required for mutation operations
+        required: false
+        default: false
+        type: boolean
+      confirm_destructive:
+        description: Additional confirmation required for delete/terminate/remove-style operations
         required: false
         default: false
         type: boolean
@@ -58,6 +64,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Install AWS SDK
+        run: python -m pip install --disable-pip-version-check -q boto3
 
       - uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -91,6 +100,7 @@ jobs:
           HD_REGION: ${{ inputs.region }}
           HD_PARAMETERS_JSON: ${{ inputs.parameters_json }}
           HD_CONFIRM_WRITE: ${{ inputs.confirm_write }}
+          HD_CONFIRM_DESTRUCTIVE: ${{ inputs.confirm_destructive }}
           HD_RESULT_PATH: high-director-aws-result.json
         run: |
           set -euo pipefail
@@ -98,7 +108,8 @@ jobs:
             --operation "$HD_OPERATION" \
             --region "$HD_REGION" \
             --parameters-json "$HD_PARAMETERS_JSON" \
-            --confirm-write "$HD_CONFIRM_WRITE"
+            --confirm-write "$HD_CONFIRM_WRITE" \
+            --confirm-destructive "$HD_CONFIRM_DESTRUCTIVE"
 
       - name: Upload sanitized AWS result
         if: always() && hashFiles('high-director-aws-result.json') != ''
