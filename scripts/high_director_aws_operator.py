@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """Structured AWS operator for High Director.
 
-The operator preserves the existing named read operations and adds `aws_execute`,
-a generic boto3-backed AWS API executor. GitHub Actions obtains AWS credentials
-and assumes the existing HighDirectorAwsAdmin role before invoking this script.
+The operator preserves named read/write operations and exposes `aws_execute`, a
+generic boto3-backed AWS API executor. GitHub Actions obtains AWS credentials and
+assumes the existing HighDirectorAwsAdmin role before invoking this script.
 """
 
 from __future__ import annotations
 
 import argparse
-import base64
 import datetime as dt
 import json
 import os
@@ -136,12 +135,9 @@ def run_aws(args: list[str], region: str | None = None) -> dict[str, Any] | list
     cmd = ["aws", *args, "--output", "json", "--no-cli-pager"]
     if region:
         cmd.extend(["--region", region])
-
     proc = subprocess.run(cmd, text=True, capture_output=True, check=False)
     if proc.returncode != 0:
-        stderr = proc.stderr.strip() or "AWS CLI command failed"
-        fail(stderr, proc.returncode)
-
+        fail(proc.stderr.strip() or "AWS CLI command failed", proc.returncode)
     text = proc.stdout.strip()
     if not text:
         return {"ok": True}
@@ -175,7 +171,6 @@ def require(params: dict[str, Any], name: str) -> Any:
 
 
 def compact_inventory(region: str) -> dict[str, Any]:
-    """Return a bounded, non-secret inventory across representative AWS services."""
     identity = run_aws_soft(["sts", "get-caller-identity"], region)
     functions = run_aws_soft(["lambda", "list-functions", "--max-items", "50"], region)
     log_groups = run_aws_soft(["logs", "describe-log-groups", "--limit", "50"], region)
@@ -228,56 +223,43 @@ def compact_inventory(region: str) -> dict[str, Any]:
 
 
 def classify_generic_action(action: str) -> tuple[bool, bool]:
-    """Return (is_write, is_destructive) for a boto3 method name."""
     normalized = action.strip().lower()
     is_read = normalized == "scan" or normalized.startswith(READ_PREFIXES)
     is_destructive = normalized.startswith(DESTRUCTIVE_PREFIXES)
     return (not is_read, is_destructive)
 
 
-def generic_aws_execute(
-    *,
-    region: str,
-    params: dict[str, Any],
-    confirm_write: bool,
-    confirm_destructive: bool,
-) -> dict[str, Any]:
+def generic_aws_execute(*, region: str, params: dict[str, Any], confirm_write: bool, confirm_destructive: bool) -> dict[str, Any]:
     service = require(params, "service")
     action = require(params, "action")
     call_parameters = params.get("parameters", {})
-
     if not isinstance(service, str) or not service.strip():
         fail("aws_execute service must be a non-empty string")
     if not isinstance(action, str) or not action.strip():
         fail("aws_execute action must be a non-empty string")
     if not isinstance(call_parameters, dict):
         fail("aws_execute parameters must be an object")
-
     service = service.strip()
     action = action.strip()
     is_write, is_destructive = classify_generic_action(action)
-
     if is_write and not confirm_write:
         fail("aws_execute write operation requires confirm_write=true")
     if is_destructive and not confirm_destructive:
         fail("aws_execute destructive operation requires confirm_destructive=true")
-
     try:
         client = boto3.client(service, region_name=region)
-    except Exception as exc:
-        fail(f"unable to create boto3 client for service {service}: {type(exc).__name__}")
-
-    method = getattr(client, action, None)
-    if method is None or not callable(method) or action.startswith("_"):
-        fail(f"unsupported boto3 action for {service}: {action}")
-
-    try:
+        method = getattr(client, action, None)
+        if method is None or not callable(method) or action.startswith("_"):
+            fail(f"unsupported boto3 action for {service}: {action}")
         response = method(**call_parameters)
+    except SystemExit:
+        raise
     except (ClientError, BotoCoreError, ParamValidationError) as exc:
         fail(f"AWS {service}.{action} failed: {exc}")
     except TypeError as exc:
         fail(f"AWS {service}.{action} parameter error: {exc}")
-
+    except Exception as exc:
+        fail(f"unable to execute AWS {service}.{action}: {type(exc).__name__}")
     return {
         "service": service,
         "action": action,
@@ -287,30 +269,73 @@ def generic_aws_execute(
     }
 
 
+def typed_lambda_update(*, region: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Revision-guarded typed Lambda configuration update.
+
+    `environment` is a complete replacement map, matching Lambda's API semantics.
+    When environment is supplied, revision_id is mandatory to reduce accidental
+    overwrites of concurrent production changes.
+    """
+    function_name = str(require(params, "function_name"))
+    request: dict[str, Any] = {"FunctionName": function_name}
+
+    if params.get("description") is not None:
+        request["Description"] = str(params["description"])
+    if params.get("memory_size") is not None:
+        request["MemorySize"] = int(params["memory_size"])
+    if params.get("timeout") is not None:
+        request["Timeout"] = int(params["timeout"])
+    if params.get("revision_id"):
+        request["RevisionId"] = str(params["revision_id"])
+
+    if "environment" in params:
+        environment = params["environment"]
+        if not isinstance(environment, dict):
+            fail("lambda environment must be a complete object of string key/value pairs")
+        if not params.get("revision_id"):
+            fail("lambda environment replacement requires revision_id")
+        variables: dict[str, str] = {}
+        for key, value in environment.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                fail("lambda environment keys and values must all be strings")
+            variables[key] = value
+        request["Environment"] = {"Variables": variables}
+
+    mutable_fields = {"Description", "MemorySize", "Timeout", "Environment"}
+    if not mutable_fields.intersection(request):
+        fail("lambda_update_function_configuration requires description, memory_size, timeout, or environment")
+
+    try:
+        client = boto3.client("lambda", region_name=region)
+        response = client.update_function_configuration(**request)
+    except (ClientError, BotoCoreError, ParamValidationError) as exc:
+        fail(f"AWS lambda.update_function_configuration failed: {exc}")
+    except TypeError as exc:
+        fail(f"AWS lambda.update_function_configuration parameter error: {exc}")
+
+    return redact_sensitive(json_safe(response))
+
+
 def build_command(operation: str, params: dict[str, Any]) -> list[str]:
     if operation == "sts_get_caller_identity":
         return ["sts", "get-caller-identity"]
-
     if operation == "lambda_list_functions":
         return ["lambda", "list-functions"]
     if operation == "lambda_get_function":
         return ["lambda", "get-function", "--function-name", str(require(params, "function_name"))]
     if operation == "lambda_get_function_configuration":
         return ["lambda", "get-function-configuration", "--function-name", str(require(params, "function_name"))]
-
     if operation == "iam_get_role":
         return ["iam", "get-role", "--role-name", str(require(params, "role_name"))]
     if operation == "iam_list_role_policies":
         return ["iam", "list-role-policies", "--role-name", str(require(params, "role_name"))]
     if operation == "iam_list_attached_role_policies":
         return ["iam", "list-attached-role-policies", "--role-name", str(require(params, "role_name"))]
-
     if operation == "cloudformation_describe_stacks":
         cmd = ["cloudformation", "describe-stacks"]
         if params.get("stack_name"):
             cmd.extend(["--stack-name", str(params["stack_name"])])
         return cmd
-
     if operation == "logs_describe_log_groups":
         cmd = ["logs", "describe-log-groups"]
         if params.get("log_group_name_prefix"):
@@ -326,41 +351,20 @@ def build_command(operation: str, params: dict[str, Any]) -> list[str]:
             cmd.extend(["--end-time", str(int(params["end_time"]))])
         cmd.extend(["--limit", str(int(params.get("limit", 100)))])
         return cmd
-
     if operation == "s3_list_buckets":
         return ["s3api", "list-buckets"]
-
     if operation == "dynamodb_describe_table":
         return ["dynamodb", "describe-table", "--table-name", str(require(params, "table_name"))]
-
     if operation == "scheduler_get_schedule":
         cmd = ["scheduler", "get-schedule", "--name", str(require(params, "name"))]
         if params.get("group_name"):
             cmd.extend(["--group-name", str(params["group_name"])])
         return cmd
-
     if operation == "events_describe_rule":
         cmd = ["events", "describe-rule", "--name", str(require(params, "name"))]
         if params.get("event_bus_name"):
             cmd.extend(["--event-bus-name", str(params["event_bus_name"])])
         return cmd
-
-    if operation == "lambda_update_function_configuration":
-        cmd = ["lambda", "update-function-configuration", "--function-name", str(require(params, "function_name"))]
-        mutable = False
-        if params.get("timeout") is not None:
-            cmd.extend(["--timeout", str(int(params["timeout"]))])
-            mutable = True
-        if params.get("memory_size") is not None:
-            cmd.extend(["--memory-size", str(int(params["memory_size"]))])
-            mutable = True
-        if params.get("description") is not None:
-            cmd.extend(["--description", str(params["description"])])
-            mutable = True
-        if not mutable:
-            fail("lambda_update_function_configuration requires timeout, memory_size, or description")
-        return cmd
-
     fail(f"unsupported operation: {operation}")
     raise AssertionError("unreachable")
 
@@ -394,7 +398,6 @@ def main() -> int:
     parser.add_argument("--confirm-write", default="false")
     parser.add_argument("--confirm-destructive", default="false")
     args = parser.parse_args()
-
     try:
         params = json.loads(args.parameters_json or "{}")
     except json.JSONDecodeError as exc:
@@ -405,7 +408,6 @@ def main() -> int:
     operation = args.operation
     if operation not in READ_OPERATIONS | WRITE_OPERATIONS:
         fail(f"operation not allowlisted: {operation}")
-
     confirm_write = args.confirm_write.lower() == "true"
     confirm_destructive = args.confirm_destructive.lower() == "true"
 
@@ -425,10 +427,13 @@ def main() -> int:
         )
         write = bool(result.get("write"))
         destructive = bool(result.get("destructive"))
+    elif operation == "lambda_update_function_configuration":
+        result = typed_lambda_update(region=args.region, params=params)
+        write = True
+        destructive = False
     else:
-        command = build_command(operation, params)
-        result = redact_sensitive(run_aws(command, region=args.region))
-        write = operation in WRITE_OPERATIONS
+        result = redact_sensitive(run_aws(build_command(operation, params), region=args.region))
+        write = False
         destructive = False
 
     envelope = {
