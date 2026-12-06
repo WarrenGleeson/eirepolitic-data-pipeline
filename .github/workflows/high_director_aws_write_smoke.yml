@@ -1,0 +1,99 @@
+name: High Director AWS typed write smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  FUNCTION_NAME: eirepolitic-instagram-insights
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    environment: instagram-publishing
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install AWS SDK
+        run: python -m pip install --disable-pip-version-check -q boto3
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.INSTAGRAM_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INSTAGRAM_AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
+
+      - name: Assume High Director AWS administrator role
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          credentials="$(aws sts assume-role \
+            --role-arn "arn:aws:iam::${account_id}:role/HighDirectorAwsAdmin" \
+            --role-session-name "high-director-write-smoke-${GITHUB_RUN_ID}" \
+            --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+            --output text)"
+          read -r access_key secret_key session_token <<< "$credentials"
+          echo "::add-mask::$access_key"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$session_token"
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
+
+      - name: Capture current Lambda configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws lambda get-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --region "$AWS_REGION" \
+            --output json > /tmp/before.json
+          jq '{description:.Description,memory_size:.MemorySize,timeout:.Timeout,revision_id:.RevisionId}' /tmp/before.json > /tmp/params.json
+
+      - name: Submit identical values through typed write operation
+        shell: bash
+        run: |
+          set -euo pipefail
+          params="$(jq -c --arg function_name "$FUNCTION_NAME" '. + {function_name:$function_name}' /tmp/params.json)"
+          python scripts/high_director_aws_operator.py \
+            --operation lambda_update_function_configuration \
+            --region "$AWS_REGION" \
+            --parameters-json "$params" \
+            --confirm-write true
+
+      - name: Wait for Lambda update completion
+        run: aws lambda wait function-updated-v2 --function-name "$FUNCTION_NAME" --region "$AWS_REGION"
+
+      - name: Verify runtime configuration unchanged and revision advanced
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws lambda get-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --region "$AWS_REGION" \
+            --output json > /tmp/after.json
+          before_description="$(jq -r '.Description' /tmp/before.json)"
+          after_description="$(jq -r '.Description' /tmp/after.json)"
+          before_memory="$(jq -r '.MemorySize' /tmp/before.json)"
+          after_memory="$(jq -r '.MemorySize' /tmp/after.json)"
+          before_timeout="$(jq -r '.Timeout' /tmp/before.json)"
+          after_timeout="$(jq -r '.Timeout' /tmp/after.json)"
+          before_revision="$(jq -r '.RevisionId' /tmp/before.json)"
+          after_revision="$(jq -r '.RevisionId' /tmp/after.json)"
+          status="$(jq -r '.LastUpdateStatus' /tmp/after.json)"
+          test "$before_description" = "$after_description"
+          test "$before_memory" = "$after_memory"
+          test "$before_timeout" = "$after_timeout"
+          test "$before_revision" != "$after_revision"
+          test "$status" = "Successful"
+          echo "typed Lambda no-op write smoke passed"
