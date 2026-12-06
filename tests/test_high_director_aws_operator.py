@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import importlib.util
 from pathlib import Path
 import unittest
@@ -31,6 +32,14 @@ class _FakeClient:
                 "SecretAccessKey": "super-secret",
             }
         }
+
+
+class StreamingBody:
+    def __init__(self, payload: bytes):
+        self.payload = payload
+
+    def read(self, amount: int = -1):
+        return self.payload if amount < 0 else self.payload[:amount]
 
 
 class GenericAwsExecutorTests(unittest.TestCase):
@@ -99,6 +108,25 @@ class GenericAwsExecutorTests(unittest.TestCase):
             confirm_destructive=False,
         )
         self.assertEqual(result["response"]["AccessKey"], "<redacted>")
+
+    def test_streaming_utf8_body_is_serialized_as_text(self):
+        result = operator.json_safe({"Body": StreamingBody(b"hello from s3")})
+        self.assertEqual(result["Body"]["encoding"], "utf-8")
+        self.assertEqual(result["Body"]["content"], "hello from s3")
+        self.assertFalse(result["Body"]["truncated"])
+
+    def test_streaming_binary_body_is_serialized_as_base64(self):
+        payload = b"\xff\x00\x01"
+        result = operator.json_safe({"Body": StreamingBody(payload)})
+        self.assertEqual(result["Body"]["encoding"], "base64")
+        self.assertEqual(result["Body"]["content"], base64.b64encode(payload).decode("ascii"))
+        self.assertFalse(result["Body"]["truncated"])
+
+    def test_streaming_body_is_bounded_and_marked_truncated(self):
+        payload = b"x" * (operator.MAX_STREAM_BODY_BYTES + 10)
+        result = operator.json_safe({"Body": StreamingBody(payload)})
+        self.assertEqual(result["Body"]["bytes_returned"], operator.MAX_STREAM_BODY_BYTES)
+        self.assertTrue(result["Body"]["truncated"])
 
 
 if __name__ == "__main__":

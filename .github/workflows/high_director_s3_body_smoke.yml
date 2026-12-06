@@ -1,0 +1,87 @@
+name: High Director S3 body smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    environment: instagram-publishing
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install AWS SDK
+        run: python -m pip install --disable-pip-version-check -q boto3
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.INSTAGRAM_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INSTAGRAM_AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
+
+      - name: Assume High Director AWS administrator role
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          credentials="$(aws sts assume-role \
+            --role-arn "arn:aws:iam::${account_id}:role/HighDirectorAwsAdmin" \
+            --role-session-name "high-director-s3-body-smoke-${GITHUB_RUN_ID}" \
+            --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+            --output text)"
+          read -r access_key secret_key session_token <<< "$credentials"
+          echo "::add-mask::$access_key"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$session_token"
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
+          echo "HD_ACCOUNT_ID=$account_id" >> "$GITHUB_ENV"
+
+      - name: Create disposable bucket and object
+        shell: bash
+        run: |
+          set -euo pipefail
+          bucket="high-director-streaming-smoke-${HD_ACCOUNT_ID}-${GITHUB_RUN_ID}"
+          key="body.txt"
+          echo "HD_BUCKET=$bucket" >> "$GITHUB_ENV"
+          echo "HD_KEY=$key" >> "$GITHUB_ENV"
+          aws s3api create-bucket \
+            --bucket "$bucket" \
+            --region "$AWS_REGION" \
+            --create-bucket-configuration LocationConstraint="$AWS_REGION" >/dev/null
+          printf 'high-director-streaming-body-ok' > /tmp/body.txt
+          aws s3api put-object --bucket "$bucket" --key "$key" --body /tmp/body.txt --region "$AWS_REGION" >/dev/null
+
+      - name: Read object through High Director aws_execute
+        shell: bash
+        run: |
+          set -euo pipefail
+          params="$(jq -cn --arg bucket "$HD_BUCKET" --arg key "$HD_KEY" '{service:"s3",action:"get_object",parameters:{Bucket:$bucket,Key:$key}}')"
+          HD_RESULT_PATH=/tmp/result.json python scripts/high_director_aws_operator.py \
+            --operation aws_execute \
+            --region "$AWS_REGION" \
+            --parameters-json "$params"
+          jq -e '.ok == true and .result.response.Body.encoding == "utf-8" and .result.response.Body.content == "high-director-streaming-body-ok" and .result.response.Body.truncated == false' /tmp/result.json >/dev/null
+
+      - name: Cleanup disposable S3 resources
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [ -n "${HD_BUCKET:-}" ]; then
+            aws s3api delete-object --bucket "$HD_BUCKET" --key "${HD_KEY:-body.txt}" --region "$AWS_REGION" >/dev/null 2>&1 || true
+            aws s3api delete-bucket --bucket "$HD_BUCKET" --region "$AWS_REGION" >/dev/null 2>&1 || true
+          fi
