@@ -1,0 +1,141 @@
+name: High Director Lambda deployment smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AWS_REGION: us-east-2
+  SOURCE_FUNCTION: eirepolitic-instagram-insights
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    environment: instagram-publishing
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install AWS SDK
+        run: python -m pip install --disable-pip-version-check -q boto3
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.INSTAGRAM_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INSTAGRAM_AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
+
+      - name: Assume High Director AWS administrator role
+        shell: bash
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          credentials="$(aws sts assume-role \
+            --role-arn "arn:aws:iam::${account_id}:role/HighDirectorAwsAdmin" \
+            --role-session-name "high-director-lambda-deploy-smoke-${GITHUB_RUN_ID}" \
+            --duration-seconds 3600 \
+            --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' \
+            --output text)"
+          read -r access_key secret_key session_token <<< "$credentials"
+          echo "::add-mask::$access_key"
+          echo "::add-mask::$secret_key"
+          echo "::add-mask::$session_token"
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
+          echo "HD_ACCOUNT_ID=$account_id" >> "$GITHUB_ENV"
+
+      - name: Prepare disposable deployment assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          bucket="high-director-lambda-smoke-${HD_ACCOUNT_ID}-${GITHUB_RUN_ID}"
+          function_name="high-director-deploy-smoke-${GITHUB_RUN_ID}"
+          echo "HD_BUCKET=$bucket" >> "$GITHUB_ENV"
+          echo "HD_FUNCTION=$function_name" >> "$GITHUB_ENV"
+          role_arn="$(aws lambda get-function-configuration \
+            --function-name "$SOURCE_FUNCTION" \
+            --region "$AWS_REGION" \
+            --query Role --output text)"
+          test -n "$role_arn"
+          echo "HD_ROLE_ARN=$role_arn" >> "$GITHUB_ENV"
+
+          mkdir -p /tmp/v1 /tmp/v2
+          cat > /tmp/v1/lambda_function.py <<'PY'
+          def lambda_handler(event, context):
+              return {"version": "v1"}
+          PY
+          cat > /tmp/v2/lambda_function.py <<'PY'
+          def lambda_handler(event, context):
+              return {"version": "v2"}
+          PY
+          (cd /tmp/v1 && zip -q /tmp/v1.zip lambda_function.py)
+          (cd /tmp/v2 && zip -q /tmp/v2.zip lambda_function.py)
+
+          aws s3api create-bucket \
+            --bucket "$bucket" \
+            --region "$AWS_REGION" \
+            --create-bucket-configuration LocationConstraint="$AWS_REGION" >/dev/null
+          aws s3api put-object --bucket "$bucket" --key v1.zip --body /tmp/v1.zip --region "$AWS_REGION" >/dev/null
+          aws s3api put-object --bucket "$bucket" --key v2.zip --body /tmp/v2.zip --region "$AWS_REGION" >/dev/null
+
+      - name: Create disposable Lambda with v1 package
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws lambda create-function \
+            --function-name "$HD_FUNCTION" \
+            --runtime python3.12 \
+            --role "$HD_ROLE_ARN" \
+            --handler lambda_function.lambda_handler \
+            --code S3Bucket="$HD_BUCKET",S3Key=v1.zip \
+            --timeout 5 \
+            --memory-size 128 \
+            --region "$AWS_REGION" >/dev/null
+          aws lambda wait function-active-v2 --function-name "$HD_FUNCTION" --region "$AWS_REGION"
+          aws lambda invoke --function-name "$HD_FUNCTION" --region "$AWS_REGION" /tmp/v1-response.json >/dev/null
+          jq -e '.version == "v1"' /tmp/v1-response.json >/dev/null
+
+      - name: Update Lambda code from S3 through High Director aws_execute
+        shell: bash
+        run: |
+          set -euo pipefail
+          params="$(jq -cn \
+            --arg fn "$HD_FUNCTION" \
+            --arg bucket "$HD_BUCKET" \
+            '{service:"lambda",action:"update_function_code",parameters:{FunctionName:$fn,S3Bucket:$bucket,S3Key:"v2.zip"}}')"
+          HD_RESULT_PATH=/tmp/update-result.json python scripts/high_director_aws_operator.py \
+            --operation aws_execute \
+            --region "$AWS_REGION" \
+            --parameters-json "$params" \
+            --confirm-write true
+          jq -e '.ok == true and .result.service == "lambda" and .result.action == "update_function_code" and .result.write == true' /tmp/update-result.json >/dev/null
+
+      - name: Verify deployed v2 code executes
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws lambda wait function-updated-v2 --function-name "$HD_FUNCTION" --region "$AWS_REGION"
+          aws lambda invoke --function-name "$HD_FUNCTION" --region "$AWS_REGION" /tmp/v2-response.json >/dev/null
+          jq -e '.version == "v2"' /tmp/v2-response.json >/dev/null
+          echo "High Director Lambda S3 deployment smoke passed"
+
+      - name: Cleanup disposable Lambda and S3 resources
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [ -n "${HD_FUNCTION:-}" ]; then
+            aws lambda delete-function --function-name "$HD_FUNCTION" --region "$AWS_REGION" >/dev/null 2>&1 || true
+          fi
+          if [ -n "${HD_BUCKET:-}" ]; then
+            aws s3api delete-object --bucket "$HD_BUCKET" --key v1.zip --region "$AWS_REGION" >/dev/null 2>&1 || true
+            aws s3api delete-object --bucket "$HD_BUCKET" --key v2.zip --region "$AWS_REGION" >/dev/null 2>&1 || true
+            aws s3api delete-bucket --bucket "$HD_BUCKET" --region "$AWS_REGION" >/dev/null 2>&1 || true
+          fi
