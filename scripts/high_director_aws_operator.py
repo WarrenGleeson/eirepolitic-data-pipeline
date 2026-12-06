@@ -9,6 +9,7 @@ assumes the existing HighDirectorAwsAdmin role before invoking this script.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import json
 import os
@@ -82,13 +83,45 @@ SENSITIVE_KEY_PARTS = (
     "session_key",
 )
 
+MAX_STREAM_BODY_BYTES = 1024 * 1024
+STREAM_BODY_CLASS_NAMES = {"StreamingBody", "StreamingChecksumBody"}
+
 
 def fail(message: str, code: int = 2) -> None:
     print(json.dumps({"ok": False, "error": message}, indent=2))
     raise SystemExit(code)
 
 
+def serialize_streaming_body(value: Any) -> Any:
+    if type(value).__name__ not in STREAM_BODY_CLASS_NAMES or not callable(getattr(value, "read", None)):
+        return value
+    data = value.read(MAX_STREAM_BODY_BYTES + 1)
+    if not isinstance(data, (bytes, bytearray)):
+        return {"streaming_body_error": "stream did not return bytes"}
+    raw = bytes(data)
+    truncated = len(raw) > MAX_STREAM_BODY_BYTES
+    visible = raw[:MAX_STREAM_BODY_BYTES]
+    try:
+        text = visible.decode("utf-8")
+    except UnicodeDecodeError:
+        return {
+            "encoding": "base64",
+            "content": base64.b64encode(visible).decode("ascii"),
+            "bytes_returned": len(visible),
+            "truncated": truncated,
+        }
+    return {
+        "encoding": "utf-8",
+        "content": text,
+        "bytes_returned": len(visible),
+        "truncated": truncated,
+    }
+
+
 def json_safe(value: Any) -> Any:
+    streaming = serialize_streaming_body(value)
+    if streaming is not value:
+        return streaming
     if isinstance(value, dict):
         return {str(k): json_safe(v) for k, v in value.items()}
     if isinstance(value, list):
