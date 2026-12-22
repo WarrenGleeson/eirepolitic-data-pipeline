@@ -118,15 +118,17 @@
     superseded and must not be merged separately.
 
 - capability: publishing_stack
-  state: draft
-  ref: ops/investigate-instagram-publishing-20260903
-  pull_requests: [107, 108, 109, 110, 111, 112]
+  state: merged
+  ref: main
+  workflows: [instagram_publish_standard.yml, instagram_schedule_inventory.yml, deploy_instagram_publisher_lambda.yml]
+  canonical_reference: publishing.yml
   notes: >
-    Six-branch stack, ~70 commits total. Mocked Meta HTTP client, DynamoDB
-    ledger, EventBridge scheduler, Lambda publisher design. Not rebuilt.
-    v1 action (Phase 6, not started): consolidate into one branch rebased
-    on main, keep draft, record exact state in publishing.yml. Nothing
-    enabled. See semantics.md publishing gate.
+    The earlier six-branch draft stack (PRs 107–112) was superseded by the
+    production standard publishing path. The September 26 immediate and
+    scheduled canaries were verified; current operational state must be
+    checked against DynamoDB, EventBridge Scheduler and provider evidence.
+    Factory renders remain non-publishing and exact human approval remains
+    required. See docs/operations/instagram_publishing_standard.md.
 
 - capability: bannerbear_placid_template_pipeline
   state: superseded
