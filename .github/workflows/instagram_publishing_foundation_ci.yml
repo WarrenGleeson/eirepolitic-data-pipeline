@@ -59,9 +59,6 @@ jobs:
             tests/test_instagram_canary.py \
             tests/test_instagram_publication_handoff.py
 
-      - name: Validate publishing CloudFormation
-        run: cfn-lint infra/publishing/*.yml
-
       - name: Validate caption templates
         run: |
           python - <<'PY'
@@ -91,3 +88,21 @@ jobs:
             tests/test_instagram_canary.py \
             tests/test_instagram_publication_handoff.py \
             -vv --tb=long
+
+      - name: Validate publishing CloudFormation
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          cfn-lint infra/publishing/*.yml > cfn-lint-results.txt 2>&1 || status=$?
+          cat cfn-lint-results.txt
+          if (( status != 0 )); then
+            python - <<'PY'
+            import pathlib
+            value = pathlib.Path("cfn-lint-results.txt").read_text(encoding="utf-8", errors="replace")
+            escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=CloudFormation lint diagnostics::{escaped}")
+            PY
+          fi
+          exit "$status"
