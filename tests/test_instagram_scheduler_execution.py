@@ -146,3 +146,38 @@ def test_published_result_is_permanent_do_not_republish_guard() -> None:
     assert should_execute_operation(published, "publish_parent") is False
     with pytest.raises(ExecutionConflict, match="already"):
         acquire_execution_lease(published, owner="worker-b", now_utc="2026-09-05T21:00:00Z")
+
+
+def test_schedule_inventory_reports_overdue_without_affecting_upcoming_slots(monkeypatch) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from publishing import schedule_inventory
+
+    past = replace(_schedule(), publication_id="past", scheduled_at_utc="2026-09-07T18:30:00Z")
+    future = replace(_schedule(), publication_id="future")
+    request = lambda schedule: SimpleNamespace(
+        publication_id=schedule.publication_id,
+        publication_version=schedule.publication_version,
+        project_id="demo",
+        period="2026-09",
+    )
+    records = [SimpleNamespace(schedule=s, request=request(s)) for s in (future, past)]
+    monkeypatch.setattr(
+        schedule_inventory, "DynamoDBPublicationLedger",
+        lambda table: SimpleNamespace(list_by_state=lambda state: records),
+    )
+    client = FakeSchedulerClient()
+    scheduler = _scheduler(client)
+    scheduler.create(future)
+    args = dict(table=object(), scheduler_client=client, scheduler_target=scheduler.target)
+
+    all_items = schedule_inventory.list_scheduled_publications(**args)
+    assert [item.publication_id for item in all_items] == ["past", "future"]
+    assert all_items[0].scheduler_state == "MISSING"
+    assert all_items[0].scheduler_matches_ledger is False
+    assert all_items[1].scheduler_matches_ledger is True
+
+    upcoming = schedule_inventory.list_upcoming_scheduled_publications(
+        **args, now_utc="2026-09-08T18:30:00Z",
+    )
+    assert [item.publication_id for item in upcoming] == ["future"]
