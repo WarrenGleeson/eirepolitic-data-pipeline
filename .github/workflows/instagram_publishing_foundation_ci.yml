@@ -98,11 +98,6 @@ jobs:
           cfn-lint infra/publishing/*.yml > cfn-lint-results.txt 2>&1 || status=$?
           cat cfn-lint-results.txt
           if (( status != 0 )); then
-            python - <<'PY'
-            import pathlib
-            value = pathlib.Path("cfn-lint-results.txt").read_text(encoding="utf-8", errors="replace")
-            escaped = value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-            print(f"::error title=CloudFormation lint diagnostics::{escaped}")
-            PY
+            python -c 'import pathlib; value = pathlib.Path("cfn-lint-results.txt").read_text(encoding="utf-8", errors="replace"); print("::error title=CloudFormation lint diagnostics::" + value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A"))'
           fi
           exit "$status"
