@@ -1,0 +1,105 @@
+name: Instagram Telegram review pilot
+
+on:
+  pull_request:
+    paths:
+      - publishing/telegram_review.py
+      - tests/test_telegram_review.py
+      - infra/publishing/telegram_review_pilot.yml
+      - .github/workflows/instagram_telegram_review_pilot.yml
+      - .github/workflows/instagram_factory_recurring.yml
+  workflow_dispatch:
+    inputs:
+      action:
+        type: choice
+        description: Validate, deploy pilot, register webhook, or send smoke message
+        options: [validate, deploy, configure_webhook, smoke]
+        default: validate
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: instagram-telegram-review-pilot-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run isolated tests and validate CloudFormation schema
+        run: |
+          python -m unittest discover -s tests -p test_telegram_review.py -v
+          python -m pip install --quiet cfn-lint
+          cfn-lint -r us-east-2 -t infra/publishing/telegram_review_pilot.yml
+
+  operate:
+    if: github.event_name == 'workflow_dispatch' && inputs.action != 'validate'
+    needs: validate
+    environment: instagram-publishing
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      ACTION: ${{ inputs.action }}
+      AWS_REGION: us-east-2
+      AWS_DEFAULT_REGION: us-east-2
+      BOT_SECRET_NAME: eirepolitic/telegram/review-pilot
+      FUNCTION_NAME: eirepolitic-telegram-review-pilot
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.INSTAGRAM_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.INSTAGRAM_AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-2
+      - name: Assume existing administrator deployment role
+        run: |
+          set -euo pipefail
+          account_id="$(aws sts get-caller-identity --query Account --output text)"
+          credentials="$(aws sts assume-role --role-arn "arn:aws:iam::${account_id}:role/HighDirectorAwsAdmin" --role-session-name telegram-pilot-${GITHUB_RUN_ID} --duration-seconds 3600 --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)"
+          read -r access_key secret_key session_token <<< "$credentials"
+          echo "::add-mask::$access_key"; echo "::add-mask::$secret_key"; echo "::add-mask::$session_token"
+          echo "AWS_ACCESS_KEY_ID=$access_key" >> "$GITHUB_ENV"
+          echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
+          echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
+      - name: Deploy isolated pilot
+        if: inputs.action == 'deploy'
+        run: |
+          set -euo pipefail
+          # Only secret metadata is read here. The Lambda reads the value at runtime.
+          secret_arn="$(aws secretsmanager describe-secret --secret-id "$BOT_SECRET_NAME" --query ARN --output text)"
+          bucket="$(aws cloudformation describe-stacks --stack-name eirepolitic-instagram-runtime-support --query "Stacks[0].Outputs[?OutputKey=='ApprovedAssetsBucketName'].OutputValue | [0]" --output text)"
+          region="$(aws s3api get-bucket-location --bucket eirepolitic-data --query LocationConstraint --output text)"
+          if [ "$region" = "None" ]; then region=us-east-1; fi
+          python - <<'PY'
+          from zipfile import ZipFile, ZIP_DEFLATED
+          with ZipFile("telegram-pilot.zip", "w", ZIP_DEFLATED) as z:
+              z.write("publishing/telegram_review.py", "telegram_review.py")
+          PY
+          digest="$(sha256sum telegram-pilot.zip | cut -d' ' -f1)"
+          key="deployments/telegram-review-pilot/$digest.zip"
+          aws s3 cp telegram-pilot.zip "s3://$bucket/$key" --only-show-errors
+          aws cloudformation deploy --stack-name "$FUNCTION_NAME" --template-file infra/publishing/telegram_review_pilot.yml --capabilities CAPABILITY_IAM --parameter-overrides CodeS3Bucket="$bucket" CodeS3Key="$key" BotSecretArn="$secret_arn" SourceS3Region="$region" --no-fail-on-empty-changeset --no-cli-pager
+          aws lambda get-function-configuration --function-name "$FUNCTION_NAME" --query '{State:State,LastUpdateStatus:LastUpdateStatus,Handler:Handler}' --no-cli-pager
+      - name: Register webhook or send owner-only test
+        if: inputs.action == 'configure_webhook' || inputs.action == 'smoke'
+        run: |
+          set -euo pipefail
+          payload="$(printf '{"action":"%s"}' "$ACTION")"
+          aws lambda invoke --function-name "$FUNCTION_NAME" --cli-binary-format raw-in-base64-out --payload "$payload" response.json > invoke-meta.json
+          python - <<'PY'
+          import json, os
+          meta=json.load(open('invoke-meta.json'))
+          result=json.load(open('response.json'))
+          assert not meta.get('FunctionError'), 'Pilot invocation failed; inspect sanitized Lambda logs'
+          if os.environ['ACTION']=='configure_webhook':
+              assert result.get('configured') is True, 'Webhook was not configured'
+          else:
+              assert result.get('status')=='sent', 'Smoke message was not sent'
+          print('Pilot operation succeeded')
+          PY

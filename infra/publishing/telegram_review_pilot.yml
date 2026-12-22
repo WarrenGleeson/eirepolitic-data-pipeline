@@ -1,0 +1,128 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Owner-only Telegram review pilot. No publication or scheduling authority.
+Parameters:
+  CodeS3Bucket:
+    Type: String
+  CodeS3Key:
+    Type: String
+  BotSecretArn:
+    Type: String
+    Description: Existing Secrets Manager secret ARN; no secret value in CloudFormation.
+  SourceS3Region:
+    Type: String
+    Default: us-east-2
+Resources:
+  ReviewTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: eirepolitic-telegram-review-pilot
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+  BotRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: TelegramReviewPilot
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/eirepolitic-telegram-review-pilot:*
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref BotSecretArn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query]
+                Resource: !GetAtt ReviewTable.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::eirepolitic-data/processed/instagram/party_issue_monthly_profile_v2/*
+  BotApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: eirepolitic-telegram-review-pilot
+      ProtocolType: HTTP
+  BotLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/eirepolitic-telegram-review-pilot
+      RetentionInDays: 30
+  BotFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: BotLogGroup
+    Properties:
+      FunctionName: eirepolitic-telegram-review-pilot
+      Description: Owner-only Telegram review notifications and notes; no publishing powers.
+      Runtime: python3.12
+      Handler: telegram_review.lambda_handler
+      Role: !GetAtt BotRole.Arn
+      MemorySize: 512
+      Timeout: 180
+      ReservedConcurrentExecutions: 3
+      Code:
+        S3Bucket: !Ref CodeS3Bucket
+        S3Key: !Ref CodeS3Key
+      Environment:
+        Variables:
+          BOT_SECRET_ARN: !Ref BotSecretArn
+          REVIEW_TABLE: !Ref ReviewTable
+          SOURCE_S3_REGION: !Ref SourceS3Region
+          WEBHOOK_URL: !Sub https://${BotApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/telegram
+  BotIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref BotApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt BotFunction.Arn
+      PayloadFormatVersion: '2.0'
+      TimeoutInMillis: 29000
+  BotRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref BotApi
+      RouteKey: POST /telegram
+      Target: !Sub integrations/${BotIntegration}
+  BotStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref BotApi
+      StageName: $default
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingRateLimit: 2
+        ThrottlingBurstLimit: 5
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BotFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${BotApi}/*/POST/telegram
+Outputs:
+  FunctionName:
+    Value: !Ref BotFunction
+  WebhookUrl:
+    Value: !Sub https://${BotApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/telegram
+  ReviewTableName:
+    Value: !Ref ReviewTable
