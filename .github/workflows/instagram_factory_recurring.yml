@@ -17,6 +17,11 @@ on:
         required: true
         default: true
         type: boolean
+      send_review_telegram:
+        description: Send review-only Telegram pilot notification (no publication)
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       project_id:
@@ -29,6 +34,10 @@ on:
       send_review_email:
         required: false
         default: true
+        type: boolean
+      send_review_telegram:
+        required: false
+        default: false
         type: boolean
 
 permissions:
@@ -57,6 +66,7 @@ jobs:
       APPROVAL_REGISTRY_REGION: ca-central-1
       SES_REGION: us-east-2
       REVIEW_S3_REGION: us-east-2
+      SEND_REVIEW_TELEGRAM: ${{ inputs.send_review_telegram }}
 
     steps:
       - uses: actions/checkout@v4
@@ -111,6 +121,10 @@ jobs:
           PY
           )
           DEST="s3://$S3_BUCKET/$PREFIX/period=$PERIOD/source_batch=$SOURCE_BATCH_ID/github_run=$GITHUB_RUN_ID"
+          # A workflow re-run must not overwrite a previously notified pilot review.
+          if [ "$SEND_REVIEW_TELEGRAM" = "true" ]; then
+            DEST="$DEST/github_attempt=$GITHUB_RUN_ATTEMPT"
+          fi
           aws s3 cp "$OUTPUT_ROOT/" "$DEST/" --recursive --only-show-errors
           aws s3 cp "$ZIP_PATH" "$DEST/$(basename "$ZIP_PATH")" --only-show-errors
           aws s3 cp "$ZIP_PATH.manifest.json" "$DEST/$(basename "$ZIP_PATH").manifest.json" --only-show-errors
@@ -141,6 +155,37 @@ jobs:
           )
           if [ -n "$APPROVAL_DOMAIN" ]; then ARGS+=(--approval-domain "$APPROVAL_DOMAIN"); fi
           "${ARGS[@]}" | tee review_email_result.json
+      - name: Deliver Telegram review (opt-in pilot)
+        if: inputs.send_review_telegram
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          report = json.load(open('generation.json', encoding='utf-8'))
+          with open(os.environ['ZIP_PATH'], 'rb') as archive:
+              digest = hashlib.file_digest(archive, 'sha256').hexdigest()
+          review = {
+              **{k: report[k] for k in ('status', 'project_id', 'period', 'source_batch_id', 'slide_count', 'qa', 'review_state', 'publication_enabled')},
+              'review_id': os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT'],
+              'review_uri': os.environ['S3_REVIEW_URI'],
+              'zip_name': Path(os.environ['ZIP_PATH']).name,
+              'zip_sha256': digest,
+          }
+          Path('telegram-request.json').write_text(json.dumps({'action':'deliver_review','review':review}), encoding='utf-8')
+          PY
+          aws lambda invoke --region us-east-2 --function-name eirepolitic-telegram-review-pilot --cli-binary-format raw-in-base64-out --payload file://telegram-request.json telegram-response.json > telegram-invoke.json
+          python - <<'PY'
+          import json
+          meta = json.load(open('telegram-invoke.json'))
+          result = json.load(open('telegram-response.json'))
+          assert not meta.get('FunctionError'), 'Telegram delivery failed; inspect sanitized Lambda logs'
+          assert result.get('delivery_state') == 'sent', 'Telegram notification needs operator attention'
+          print('Telegram review notification sent: ' + result['review_id'])
+          with open('telegram_review_result.json', 'w') as out:
+              json.dump({k:result[k] for k in ('review_id','delivery_state')}, out)
+          PY
       - name: Upload workflow evidence
         uses: actions/upload-artifact@v4
         with:
@@ -148,6 +193,7 @@ jobs:
           path: |
             generation.json
             review_email_result.json
+            telegram_review_result.json
             ${{ env.OUTPUT_ROOT }}/qa_summary.csv
             ${{ env.OUTPUT_ROOT }}/run_manifest.json
             ${{ env.OUTPUT_ROOT }}/contact_sheets/
@@ -166,6 +212,10 @@ jobs:
             echo "- Publishing enabled: \`false\`"
             echo "- Review S3 URI: \`$S3_REVIEW_URI\`"
             echo "- Review email requested: \`${{ inputs.send_review_email }}\`"
+            echo "- Telegram pilot requested: \`${{ inputs.send_review_telegram }}\`"
+            if [ -f telegram_review_result.json ]; then
+              echo "- Telegram pilot notification: sent (review-only)"
+            fi
             if [ -f review_email_result.json ]; then
               MESSAGE_ID=$(python -c "import json; print(json.load(open('review_email_result.json')).get('message_id',''))")
               APPROVAL_ENABLED=$(python -c "import json; print(str(json.load(open('review_email_result.json')).get('approval_enabled',False)).lower())")
@@ -174,3 +224,4 @@ jobs:
               echo "- Reply-to approval enabled: \`$APPROVAL_ENABLED\`"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
