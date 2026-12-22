@@ -50,7 +50,6 @@ Resources:
     Type: AWS::SES::ReceiptRule
     DependsOn:
       - SesInvokeApprovalLambdaPermission
-      - ApprovalReceiptRuleSet
     Properties:
       RuleSetName: !Ref ApprovalReceiptRuleSet
       Rule:
