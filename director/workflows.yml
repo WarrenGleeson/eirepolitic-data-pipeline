@@ -10,8 +10,8 @@
 
 # AUTO-GENERATED — do not hand-edit below this line until the matching END marker.
 inventory:
-  generated_from: GitHub Actions workflows API (all 148 workflows in the repo)
-  generated_at_last_hand_sync: "2026-10-19"
+  generated_from: GitHub Actions workflows API (all 162 workflows in the repo)
+  generated_at_last_hand_sync: "2026-12-22"
   workflows:
     - id: 232687901
       name: Run Absence Reason (Manual)
@@ -105,6 +105,10 @@ inventory:
       name: Schedule approved recorded voting participation posts
       path: .github/workflows/director_recorded_voting_participation_schedule.yml
       state: active
+    - id: 410579713
+      name: Recover missing recorded-voting TDs Instagram carousel
+      path: .github/workflows/director_recover_tds_carousel.yml
+      state: active
     - id: 349881195
       name: Deploy deterministic division context
       path: .github/workflows/division_context_deploy.yml
@@ -124,6 +128,46 @@ inventory:
     - id: 348000393
       name: Fine Gael Colored Logo Review
       path: .github/workflows/fine_gael_color_review.yml
+      state: active
+    - id: 435049041
+      name: High Director artifact contract diagnostic
+      path: .github/workflows/high_director_artifact_contract_diagnostic.yml
+      state: active
+    - id: 435048557
+      name: High Director artifact reader diagnostic
+      path: .github/workflows/high_director_artifact_reader_diagnostic.yml
+      state: active
+    - id: 434977606
+      name: High Director AWS operator
+      path: .github/workflows/high_director_aws_operator.yml
+      state: active
+    - id: 441349181
+      name: Validate High Director AWS operator
+      path: .github/workflows/high_director_aws_operator_ci.yml
+      state: active
+    - id: 443350667
+      name: High Director AWS typed write smoke
+      path: .github/workflows/high_director_aws_write_smoke.yml
+      state: active
+    - id: 441353454
+      name: High Director generic AWS smoke
+      path: .github/workflows/high_director_generic_aws_smoke.yml
+      state: active
+    - id: 443373431
+      name: High Director Lambda deployment smoke
+      path: .github/workflows/high_director_lambda_deploy_smoke.yml
+      state: active
+    - id: 435042925
+      name: High Director Lambda refresh
+      path: .github/workflows/high_director_lambda_refresh.yml
+      state: active
+    - id: 435043732
+      name: High Director Lambda verify
+      path: .github/workflows/high_director_lambda_verify.yml
+      state: active
+    - id: 443372691
+      name: High Director S3 body smoke
+      path: .github/workflows/high_director_s3_body_smoke.yml
       state: active
     - id: 271160957
       name: Instagram Campaign Render (Manual)
@@ -200,6 +244,14 @@ inventory:
     - id: 317069154
       name: .github/workflows/instagram_factory_visual_validation_plan_update.yml
       path: .github/workflows/instagram_factory_visual_validation_plan_update.yml
+      state: active
+    - id: 410648524
+      name: Instagram Insights collector CI
+      path: .github/workflows/instagram_insights_ci.yml
+      state: active
+    - id: 419515501
+      name: Instagram Insights infrastructure operations
+      path: .github/workflows/instagram_insights_operations.yml
       state: active
     - id: 271160958
       name: Instagram Media Generator Test (Manual)
@@ -600,6 +652,10 @@ inventory:
     - id: 226713770
       name: Unified Speech Issue Classifier (Manual)
       path: .github/workflows/speech_issue_classifier.yml
+      state: active
+    - id: 452653365
+      name: tmp aws oidc check
+      path: .github/workflows/tmp-aws-oidc-check.yml
       state: active
     - id: 351231826
       name: Deploy Written PQ answer foundations

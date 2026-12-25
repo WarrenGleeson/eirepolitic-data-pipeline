@@ -191,3 +191,29 @@ def test_state_query_uses_gsi() -> None:
     rows = ledger.list_by_state("scheduled")
     assert len(rows) == 1
     assert table.last_call[1]["IndexName"] == "state-scheduled_at-index"
+
+
+def test_state_query_reads_every_page() -> None:
+    table = FakeDynamoTable()
+    ledger = DynamoDBPublicationLedger(table)
+    ledger.create_publication(_request())
+    ledger.record_approval(_approval())
+    ledger.put_schedule(_schedule())
+    first = deepcopy(table.item)
+    second = deepcopy(first)
+    second["request"]["publication_id"] = "pub-2"
+    second["schedule"]["publication_id"] = "pub-2"
+    marker = {"pk": "first", "sk": "CONTROL"}
+    calls = []
+
+    def query(**kwargs):
+        calls.append(kwargs)
+        if "ExclusiveStartKey" not in kwargs:
+            return {"Items": [first], "LastEvaluatedKey": marker}
+        assert kwargs["ExclusiveStartKey"] == marker
+        return {"Items": [second]}
+
+    table.query = query
+    rows = ledger.list_by_state("scheduled")
+    assert [row.request.publication_id for row in rows] == ["pub-1", "pub-2"]
+    assert len(calls) == 2

@@ -43,7 +43,7 @@ jobs:
           echo "AWS_SECRET_ACCESS_KEY=$secret_key" >> "$GITHUB_ENV"
           echo "AWS_SESSION_TOKEN=$session_token" >> "$GITHUB_ENV"
 
-      - name: List upcoming scheduled Instagram publications
+      - name: List upcoming and overdue scheduled Instagram publications
         run: |
           set -euo pipefail
           python -m pip install --quiet boto3
@@ -53,11 +53,13 @@ jobs:
           FUNCTION_ARN="$function_arn" ROLE_ARN="$role_arn" DLQ_ARN="$dlq_arn" python - <<'PY'
           import json, os, boto3
           from dataclasses import asdict
-          from publishing.schedule_inventory import list_upcoming_scheduled_publications
+          from datetime import datetime, timezone
+          from publishing.schedule_inventory import list_scheduled_publications
           from publishing.scheduler import SchedulerTarget
 
           table = boto3.resource('dynamodb', region_name='us-east-2').Table('eirepolitic-publications')
-          items = list_upcoming_scheduled_publications(
+          now = datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+          items = list_scheduled_publications(
               table=table,
               scheduler_client=boto3.client('scheduler', region_name='us-east-2'),
               scheduler_target=SchedulerTarget(
@@ -66,8 +68,11 @@ jobs:
                   dlq_arn=os.environ['DLQ_ARN'],
               ),
           )
-          value = [asdict(item) for item in items]
-          print(json.dumps(value, indent=2))
+          value = [asdict(item) for item in items if item.scheduled_at_utc >= now]
+          overdue = [asdict(item) for item in items if item.scheduled_at_utc < now]
+          print(json.dumps({"upcoming": value, "overdue": overdue}, indent=2))
+          if overdue:
+              print(f"::warning::{len(overdue)} overdue scheduled publication(s) need reconciliation; do not republish automatically.")
           if os.environ.get('GITHUB_STEP_SUMMARY'):
               with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as handle:
                   handle.write('## Upcoming Instagram schedule\n\n')
@@ -81,4 +86,16 @@ jobs:
                               f"| {item['scheduled_local']} | {item['timezone']} | {item['project_id']} | "
                               f"{item['publication_id']} | {item['scheduler_state']} | {item['scheduler_matches_ledger']} |\n"
                           )
+                  handle.write('\n## Overdue scheduled records (reconciliation required)\n\n')
+                  if not overdue:
+                      handle.write('No overdue scheduled records.\n')
+                  else:
+                      handle.write('| UTC due time | Project | Publication | Scheduler | Verified |\n')
+                      handle.write('|---|---|---|---|---|\n')
+                      for item in overdue:
+                          handle.write(
+                              f"| {item['scheduled_at_utc']} | {item['project_id']} | "
+                              f"{item['publication_id']} | {item['scheduler_state']} | {item['scheduler_matches_ledger']} |\n"
+                          )
+                      handle.write('\nDo not retry until provider media and durable execution state are reconciled.\n')
           PY

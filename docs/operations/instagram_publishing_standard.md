@@ -52,7 +52,7 @@ A valid upcoming scheduled publication should normally have:
 - a DynamoDB control record in `scheduled` state; and
 - a matching enabled EventBridge schedule with the expected publication ID/version payload, target Lambda, execution role, and DLQ.
 
-The schedule inventory workflow cross-checks these two layers and flags a missing/mismatched EventBridge job.
+The schedule inventory workflow cross-checks these two layers and flags a missing/mismatched EventBridge job. It also lists overdue records that are still marked `scheduled`, separately from upcoming posts. An overdue record is not evidence that Instagram failed to publish: reconcile durable execution and provider media state before cancelling, retrying, or scheduling replacement content.
 
 ## Mandatory pre-scheduling check
 

@@ -222,10 +222,17 @@ class DynamoDBPublicationLedger:
         return self._to_record(response["Attributes"])
 
     def list_by_state(self, state: str) -> list[PublicationRecord]:
-        response = self.table.query(
-            IndexName="state-scheduled_at-index",
-            KeyConditionExpression="#state = :state",
-            ExpressionAttributeNames={"#state": "state"},
-            ExpressionAttributeValues={":state": state},
-        )
-        return [self._to_record(item) for item in response.get("Items", [])]
+        params: dict[str, Any] = {
+            "IndexName": "state-scheduled_at-index",
+            "KeyConditionExpression": "#state = :state",
+            "ExpressionAttributeNames": {"#state": "state"},
+            "ExpressionAttributeValues": {":state": state},
+        }
+        records: list[PublicationRecord] = []
+        while True:
+            response = self.table.query(**params)
+            records.extend(self._to_record(item) for item in response.get("Items", []))
+            last_key = response.get("LastEvaluatedKey")
+            if not last_key:
+                return records
+            params["ExclusiveStartKey"] = last_key
